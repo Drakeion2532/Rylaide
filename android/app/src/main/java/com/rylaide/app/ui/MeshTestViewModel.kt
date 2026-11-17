@@ -217,7 +217,18 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
     val testSummary: String
         get() = mesh.timings.summary(mesh.drops) +
             (if (farthestLine.isNotEmpty()) "\n$farthestLine" else "") +
-            "\n" + delayTestText.substringBefore(" One way").substringBefore(" Accuracy")
+            "\n" + delayTestText.substringBefore(" One way").substringBefore(" Accuracy") +
+            "\n" + internetLine +
+            (if (mesh.voiceSkippedBacklog > 0) "\nOffline link busy: skipped ${mesh.voiceSkippedBacklog} voice packets to stay live" else "")
+
+    /** One line on the internet path for the test panels. */
+    val internetLine: String
+        get() = when {
+            !mesh.internetEnabled -> "Internet: off for this ride"
+            mesh.internetUp -> "Internet: connected"
+            mesh.internetProblem.isNotEmpty() -> "Internet: down · ${mesh.internetProblem}"
+            else -> "Internet: connecting…"
+        }
 
     private var noiseLevelState by mutableStateOf(com.rylaide.app.audio.NoiseSuppressor.Level.LOW)
     /** Strength of Rylaide's own wind and background noise reducer. Planned as a paid feature later. */
@@ -445,7 +456,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
      */
     fun exportLog(): String {
         var text = "Rylaide log (group code and relay address hidden)\n" +
-            "$sessionText\n${mesh.timings.summary(mesh.drops)}\n$delayTestText\nVoice packets sent ${framesSent.get()}, received ${framesReceived.get()}\n\n" +
+            "$sessionText\n${mesh.timings.summary(mesh.drops)}\n$internetLine\n$delayTestText\nVoice packets sent ${framesSent.get()}, received ${framesReceived.get()}\n\n" +
             log.reversed().joinToString("\n")
         if (lastGroupCode.isNotBlank()) text = text.replace(lastGroupCode, "<code>")
         val relay = relayUrl.trim()
@@ -488,7 +499,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         fun granted(p: String) =
             ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
         addLog(
-            "Build 30, built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
+            "Build 31, voice sent 3 frames per packet + faster backlog guard + internet status shown + built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
                 "coarse=${granted(Manifest.permission.ACCESS_COARSE_LOCATION)} " +
                 "fine=${granted(Manifest.permission.ACCESS_FINE_LOCATION)} " +
                 "mic=${granted(Manifest.permission.RECORD_AUDIO)}"

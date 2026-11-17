@@ -80,6 +80,11 @@ class MeshDiscoveryManager(
         private const val PING_INTERVAL_MS = 2000L
         private const val HEALTH_INTERVAL_MS = 1000L
         private const val CONGESTED_RTT_MS = 1000
+        // Voice packets handed to Nearby but not yet sent. 4 packets = 240 ms of
+        // speech; past that, new voice is skipped so the queue never grows into seconds.
+        private const val MAX_VOICE_IN_FLIGHT = 4
+        // A packet with no send report after this long is forgotten.
+        private const val IN_FLIGHT_EXPIRY_MS = 1500L
         private const val RECOVERED_RTT_MS = 400
         private const val POSITION_INTERVAL_MS = 2000L
         private const val POSITION_EXPIRY_MS = 30_000L
@@ -387,8 +392,12 @@ class MeshDiscoveryManager(
         linkRttMs = -1
         linkRttWorstMs = -1
         internetLastSeen.clear()
+        voiceInFlight.clear()
+        sendReportsSeen = false
+        voiceSkippedBacklog = 0
         playedViaInternet = 0
         playedViaNearby = 0
+        internetEnabled = relayServerUrl.isNotBlank()
         if (relayServerUrl.isNotBlank()) {
             val udp = relayServerUrl.trim().startsWith("udp://")
             internet = if (udp) UdpLink(internetListener) else InternetLink(internetListener)
@@ -426,6 +435,11 @@ class MeshDiscoveryManager(
 
     /** True while the relay server connection is up. */
     val internetUp: Boolean get() = internet.up
+    /** True when this ride was started with a relay address. */
+    @Volatile var internetEnabled: Boolean = false
+        private set
+    /** Why the internet path is not up, in plain words (empty while connecting or up). */
+    val internetProblem: String get() = internet.lastProblem
 
     /** Call when the phone's network changes so the internet path reconnects at once. */
     fun internetReconnect() = internet.reconnectNow()
@@ -505,13 +519,45 @@ class MeshDiscoveryManager(
         if (transports.send(message, Priority.VOICE) == 0 && connected.isNotEmpty()) audioDropped++
     }
 
+    // ---- Backlog guard: count voice packets Nearby has not finished sending ----
+    private val voiceInFlight = ConcurrentHashMap<Long, Long>()
+    // Only trust the count once Nearby has reported a finished send at least once.
+    @Volatile private var sendReportsSeen = false
+    /** Voice packets skipped because the offline link already had enough waiting. */
+    @Volatile var voiceSkippedBacklog: Int = 0
+        private set
+    @Volatile private var backlogNoticeAtMs = 0L
+
+    private fun sendVoicePayload(bytes: ByteArray) {
+        val targets = connected.keys.toList()
+        if (targets.isEmpty()) return
+        val payload = Payload.fromBytes(bytes)
+        voiceInFlight[payload.id] = System.currentTimeMillis()
+        client.sendPayload(targets, payload)
+    }
+
+    private fun voiceBacklogFull(): Boolean {
+        if (!sendReportsSeen) return false
+        val now = System.currentTimeMillis()
+        voiceInFlight.entries.removeIf { now - it.value > IN_FLIGHT_EXPIRY_MS }
+        val full = voiceInFlight.size >= MAX_VOICE_IN_FLIGHT
+        if (full) {
+            voiceSkippedBacklog++
+            if (now - backlogNoticeAtMs > 5000) {
+                backlogNoticeAtMs = now
+                mainHandler.post { listener.onStatus("Offline link busy: skipped some voice to stay live (${voiceSkippedBacklog} packets so far)") }
+            }
+        }
+        return full
+    }
+
     // The roads a packet can take; voice goes on every usable one.
     private val transports = TransportManager(
         listOf(
             NearbyTransport(
                 hasPeers = { connected.isNotEmpty() },
-                backedUp = { congested },
-                sender = { client.sendPayload(connected.keys.toList(), Payload.fromBytes(it)) }
+                backedUp = { congested || voiceBacklogFull() },
+                sender = { sendVoicePayload(it) }
             ),
             InternetTransport({ internet })
         )
@@ -693,7 +739,10 @@ class MeshDiscoveryManager(
         }
 
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
-            // Nothing to track for small BYTES payloads.
+            // Reports arrive for packets we send too. A finished one leaves the backlog count.
+            if (update.status != PayloadTransferUpdate.Status.IN_PROGRESS) {
+                if (voiceInFlight.remove(update.payloadId) != null) sendReportsSeen = true
+            }
         }
     }
 

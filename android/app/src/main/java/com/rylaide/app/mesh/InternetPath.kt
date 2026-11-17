@@ -9,6 +9,8 @@ interface InternetPath {
     }
 
     val up: Boolean
+    /** Plain-words reason the path is not up (empty while up or before the first try). */
+    val lastProblem: String get() = ""
     fun start(serverUrl: String, room: String)
     fun stop()
     fun reconnectNow()

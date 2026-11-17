@@ -34,6 +34,8 @@ class InternetLink(
 
     @Volatile override var up: Boolean = false
         private set
+    @Volatile override var lastProblem: String = ""
+        private set
 
     private val lock = Any()
     private var url: String? = null
@@ -86,37 +88,59 @@ class InternetLink(
         synchronized(lock) {
             if (!wanted) return
             target = url ?: return
-            socket?.cancel()
+            // Forget the old socket before cancelling it, so its failure callback is
+            // ignored instead of scheduling a second reconnect on top of this one.
+            val old = socket
+            socket = null
+            old?.cancel()
         }
         val request = try {
             Request.Builder().url(target).build()
         } catch (t: IllegalArgumentException) {
+            lastProblem = "the relay address is not valid"
             return
         }
-        val ws = client.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                synchronized(lock) {
-                    if (webSocket !== socket) return
-                    backoffMs = FIRST_RETRY_MS
+        // Create the socket while holding the lock: its callbacks also take the lock,
+        // so onOpen can never run before `socket` points at it (it used to be possible).
+        synchronized(lock) {
+            socket = client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    synchronized(lock) {
+                        if (webSocket !== socket) return
+                        backoffMs = FIRST_RETRY_MS
+                    }
+                    lastProblem = ""
+                    setUp(true)
                 }
-                setUp(true)
-            }
 
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                listener.onInternetMessage(bytes.toByteArray())
-            }
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    listener.onInternetMessage(bytes.toByteArray())
+                }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                // The server hung up. Answer the close, then reconnect.
-                try { webSocket.close(1000, null) } catch (_: Throwable) { }
-                lost(webSocket)
-            }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    // The server hung up. Answer the close, then reconnect.
+                    try { webSocket.close(1000, null) } catch (_: Throwable) { }
+                    lastProblem = "relay closed the connection ($code)"
+                    lost(webSocket)
+                }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket)
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket)
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost(webSocket)
-        })
-        synchronized(lock) { socket = ws }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    lastProblem = describe(t, response)
+                    lost(webSocket)
+                }
+            })
+        }
+    }
+
+    private fun describe(t: Throwable, response: Response?): String = when {
+        response != null -> "relay answered ${response.code} instead of connecting"
+        t is java.net.UnknownHostException -> "cannot find the relay (no internet, or the network blocks it)"
+        t is java.net.SocketTimeoutException -> "relay did not answer in time"
+        t is javax.net.ssl.SSLException -> "secure connection to the relay failed"
+        t is java.net.ConnectException -> "could not connect to the relay"
+        else -> "connection failed (${t.javaClass.simpleName})"
     }
 
     private fun lost(ws: WebSocket) {
