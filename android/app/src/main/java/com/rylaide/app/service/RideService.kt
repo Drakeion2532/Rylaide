@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.net.wifi.WifiManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.rylaide.app.ui.HomeActivity
@@ -33,6 +34,7 @@ import com.rylaide.app.ui.HomeActivity
 class RideService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -66,12 +68,31 @@ class RideService : Service() {
                 acquire(12L * 60 * 60 * 1000) // a ride never lasts 12 hours; this is a safety stop
             }
         }
+        if (wifiLock == null) {
+            // With the screen off, Wi-Fi naps between packets to save battery, which
+            // adds 100 to 300 ms bursts of delay to the internet path. This keeps it awake
+            // for the ride only. It does not turn Wi-Fi on, and costs nothing on mobile data.
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = wm.createWifiLock(mode, "Rylaide:ride").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (_: Throwable) {
+                // Not essential: the ride carries on without it.
+            }
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
         super.onDestroy()
     }
 

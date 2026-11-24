@@ -11,8 +11,12 @@ interface InternetPath {
     val up: Boolean
     /** Plain-words reason the path is not up (empty while up or before the first try). */
     val lastProblem: String get() = ""
+    /** Bytes handed over but not yet sent. Grows when the network stalls. */
+    val backlogBytes: Long get() = 0L
     fun start(serverUrl: String, room: String)
     fun stop()
+    /** Stops for good and frees its threads. The path is not used again afterwards. */
+    fun close() = stop()
     fun reconnectNow()
     fun send(bytes: ByteArray): Boolean
 }

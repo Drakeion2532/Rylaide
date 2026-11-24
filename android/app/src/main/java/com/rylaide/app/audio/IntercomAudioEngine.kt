@@ -34,7 +34,33 @@ class IntercomAudioEngine(
         const val SILENT_FALLBACK_FRAMES = 500
         private const val PLAYBACK_BUFFER_FRAMES = 3 // 60 ms
         private const val PRE_ROLL_FRAMES = 4 // 80 ms of audio before speech starts
+        /** How long after someone else's voice the mic stays held in speaker mode. */
+        private const val ECHO_HOLD_NS = 300_000_000L
+        /** A played frame louder than this counts as someone talking (for the echo guard). */
+        private const val ECHO_PLAY_PEAK = 600
     }
+
+    /**
+     * Speaker mode guard. With the phone on speaker the mic hears the other rider's
+     * voice and sends it straight back, and two phones in one room feed each other
+     * nonstop (the Build 30 test: one phone sent for the whole ride). The phone's echo
+     * canceller cannot remove sound from ANOTHER phone. While this is on, the mic does
+     * not send while someone else's voice is playing, like a walkie-talkie. With
+     * earphones or a headset it is off, so riders can talk over each other.
+     */
+    @Volatile var speakerEchoGuard: Boolean = false
+    @Volatile private var lastRemoteSoundNs = 0L
+    /** 20 ms frames the echo guard held back. */
+    @Volatile var echoGuardedFrames = 0L
+        private set
+
+    /**
+     * Set when the mic or the speaker stopped working while running (for example the
+     * phone's audio system restarted after a headset change). The app then restarts
+     * the audio instead of riding on silently with a dead mic.
+     */
+    @Volatile var failure: String? = null
+        private set
 
     /** Open mic: when true, speech is sent to the group. */
     @Volatile
@@ -109,8 +135,19 @@ class IntercomAudioEngine(
     private var sendSeq = 0
 
     private class PeerStream {
-        // Voice now arrives 3 frames at a time, so start once one packet is in.
-        val jitter = JitterBuffer(prebufferFrames = VoiceBundle.FRAMES_PER_PACKET, adaptive = true)
+        // Voice arrives 3 frames (one packet) at a time, so every setting is counted in
+        // whole packets: start after one packet, grow up to three, never hold more than
+        // six (360 ms), and only shed delay once two whole packets too many are waiting.
+        // Build 31 still used single-frame settings, so one late packet cut the sound.
+        val jitter = JitterBuffer(
+            prebufferFrames = VoiceBundle.FRAMES_PER_PACKET,
+            maxFrames = VoiceBundle.FRAMES_PER_PACKET * 6,
+            catchUpExtraFrames = VoiceBundle.FRAMES_PER_PACKET * 2,
+            adaptive = true,
+            minPrebuffer = VoiceBundle.FRAMES_PER_PACKET,
+            maxPrebuffer = VoiceBundle.FRAMES_PER_PACKET * 3,
+            concealUnderrunFrames = 2
+        )
         val decoder = OpusVoiceDecoder()
         @Volatile var lastHeardMs = 0L
     }
@@ -144,6 +181,9 @@ class IntercomAudioEngine(
     fun start() {
         if (running) return
         running = true
+        failure = null
+        lastRemoteSoundNs = 0L
+        echoGuardedFrames = 0L
         vad.reset()
         peers.clear()
         sendSeq = 0
@@ -226,6 +266,10 @@ class IntercomAudioEngine(
     fun stop() {
         if (!running) return
         running = false
+        // Stop the mic first: that wakes the capture thread if it is stuck in read() on a
+        // dead mic, so it ends before the mic is released underneath it. (The speaker
+        // thread finishes its 20 ms write by itself.)
+        recorder?.let { try { it.stop() } catch (_: IllegalStateException) { } }
         captureThread?.join(500)
         playbackThread?.join(500)
         captureThread = null
@@ -236,10 +280,7 @@ class IntercomAudioEngine(
         echoCanceler = null
         noiseSuppressor = null
 
-        recorder?.let {
-            try { it.stop() } catch (_: IllegalStateException) { }
-            it.release()
-        }
+        recorder?.release()
         recorder = null
 
         track?.let {
@@ -248,6 +289,12 @@ class IntercomAudioEngine(
         }
         track = null
         peers.clear()
+    }
+
+    /** Stops and starts again with the same settings (used after [failure]). */
+    fun restart() {
+        stop()
+        start()
     }
 
     /**
@@ -279,12 +326,21 @@ class IntercomAudioEngine(
         // send them first when speech begins.
         val preRoll = java.util.ArrayDeque<ShortArray>()
         var speaking = false
-        rec.startRecording()
+        try {
+            rec.startRecording()
+        } catch (t: IllegalStateException) {
+            if (running) failure = "the mic could not start"
+            return
+        }
         while (running) {
             var read = 0
             while (read < FRAME_SAMPLES && running) {
                 val n = rec.read(buffer, read, FRAME_SAMPLES - read)
-                if (n <= 0) return
+                if (n <= 0) {
+                    // Before, this ended the mic silently for the rest of the ride.
+                    if (running) failure = "the mic stopped working (code $n)"
+                    return
+                }
                 read += n
             }
             if (!running) return
@@ -308,11 +364,19 @@ class IntercomAudioEngine(
             highPass.process(buffer)
             noiseReducer.process(buffer)
             applySensitivity(buffer)
-            if (!micOpen) {
+            val echoHeld = speakerEchoGuard && micOpen &&
+                System.nanoTime() - lastRemoteSoundNs < ECHO_HOLD_NS
+            if (!micOpen || echoHeld) {
                 flushBundle()
                 speaking = false
                 preRoll.clear()
-                vad.isSpeech(buffer) // keeps the on-screen level meter live
+                if (echoHeld) {
+                    echoGuardedFrames++
+                } else {
+                    // Keeps the on-screen level meter live. Not while the guard holds:
+                    // the other rider's voice must not teach the gate what "quiet" is.
+                    vad.isSpeech(buffer)
+                }
                 continue
             }
             if (vad.isSpeech(buffer)) {
@@ -380,14 +444,20 @@ class IntercomAudioEngine(
         val heard = ShortArray(FRAME_SAMPLES)
         while (running) {
             java.util.Arrays.fill(mix, 0)
+            var peak = 0
             for (stream in peers.values) {
                 val ok = when (val r = stream.jitter.take()) {
                     is JitterBuffer.Result.Packet -> stream.decoder.decode(r.data, pcm)
                     JitterBuffer.Result.Missing -> stream.decoder.conceal(pcm)
                     JitterBuffer.Result.Nothing -> false
                 }
-                if (ok) for (i in 0 until FRAME_SAMPLES) mix[i] += pcm[i].toInt()
+                if (ok) for (i in 0 until FRAME_SAMPLES) {
+                    val v = pcm[i].toInt()
+                    mix[i] += v
+                    if (v > peak) peak = v else if (-v > peak) peak = -v
+                }
             }
+            if (peak > ECHO_PLAY_PEAK) lastRemoteSoundNs = System.nanoTime()
             val heardCallback = onToneHeard
             if (heardCallback != null) {
                 for (i in 0 until FRAME_SAMPLES) heard[i] = mix[i].coerceIn(-32768, 32767).toShort()
@@ -407,6 +477,11 @@ class IntercomAudioEngine(
                 out[i] = v.coerceIn(-32768.0, 32767.0).toInt().toShort()
             }
             val written = tr.write(out, 0, FRAME_SAMPLES)
+            if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                // The speaker went away under us (audio system restart, device change).
+                if (running) failure = "the speaker stopped working"
+                return
+            }
             if (written < 0) Thread.sleep(20) // track not ready: avoid a busy loop
         }
     }

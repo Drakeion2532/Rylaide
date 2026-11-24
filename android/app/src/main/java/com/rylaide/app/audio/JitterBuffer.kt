@@ -26,7 +26,13 @@ class JitterBuffer(
      */
     private val adaptive: Boolean = false,
     private val minPrebuffer: Int = 2,
-    private val maxPrebuffer: Int = 5
+    private val maxPrebuffer: Int = 5,
+    /**
+     * When the buffer runs dry in the middle of speech, fill up to this many frames
+     * with the codec's smooth concealment instead of a hard gap. If the missing packet
+     * then turns up, it counts as late and the buffer grows. 0 keeps the old behaviour.
+     */
+    private val concealUnderrunFrames: Int = 0
 ) {
 
     sealed class Result {
@@ -54,6 +60,9 @@ class JitterBuffer(
     @Volatile var concealed = 0L
         private set
     @Volatile var bufferedFrames = 0
+        private set
+    /** Frames filled smoothly because the buffer ran dry for a moment. */
+    @Volatile var underrunFilled = 0L
         private set
     /** Frames skipped on purpose to shed delay after a burst of packets. */
     @Volatile var skipped = 0L
@@ -119,6 +128,15 @@ class JitterBuffer(
         }
         // Empty: the rider stopped talking, or the link stalled.
         emptyStreak++
+        if (emptyStreak <= concealUnderrunFrames) {
+            // Most often the next packet is only a little late: a smooth fill sounds far
+            // better than a click of silence. Not counted as lost, so the end of every
+            // sentence does not make the buffer grow.
+            nextSeq++
+            underrunFilled++
+            bufferedFrames = 0
+            return Result.Missing
+        }
         if (emptyStreak > 5) {
             playing = false
             highestSeq = -1L

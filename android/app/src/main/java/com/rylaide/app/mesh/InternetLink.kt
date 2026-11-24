@@ -24,11 +24,7 @@ import java.util.concurrent.TimeUnit
  */
 class InternetLink(
     private val listener: InternetPath.Listener,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(10, TimeUnit.SECONDS)
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = SHARED_CLIENT
 ) : InternetPath {
     interface Listener : InternetPath.Listener
 
@@ -74,6 +70,15 @@ class InternetLink(
             backoffMs = FIRST_RETRY_MS
         }
         open()
+    }
+
+    override val backlogBytes: Long
+        get() = synchronized(lock) { socket }?.queueSize() ?: 0L
+
+    /** Stops for good: a new ride makes a new link, so the timer thread must not be left behind. */
+    override fun close() {
+        stop()
+        timer.shutdownNow()
     }
 
     /** Sends a packet. False if the internet path is down (the offline path is unaffected). */
@@ -169,5 +174,17 @@ class InternetLink(
     companion object {
         const val FIRST_RETRY_MS = 500L
         const val MAX_RETRY_MS = 5000L
+
+        /**
+         * One client for every ride. Each OkHttp client starts its own threads and
+         * connection pool, and Build 31 made a new one at every Start without closing it.
+         */
+        val SHARED_CLIENT: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .pingInterval(10, TimeUnit.SECONDS)
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.SECONDS)
+                .build()
+        }
     }
 }

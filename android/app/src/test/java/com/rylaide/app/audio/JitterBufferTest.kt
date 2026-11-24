@@ -135,4 +135,52 @@ class JitterBufferTest {
         repeat(7) { b.takeValue() }
         assertEquals(3, b.prebufferNow)
     }
+
+    @Test
+    fun underrunIsFilledSmoothlyThenALatePacketGrowsTheBuffer() {
+        val b = JitterBuffer(
+            prebufferFrames = 3, adaptive = true, minPrebuffer = 3, maxPrebuffer = 9,
+            concealUnderrunFrames = 2
+        )
+        for (i in 0..2) b.put(i, data(i))
+        assertEquals(0, b.takeValue()); assertEquals(1, b.takeValue()); assertEquals(2, b.takeValue())
+        // The next packet is late: a smooth fill instead of silence, not counted as lost.
+        assertEquals(-1, b.takeValue())
+        assertEquals(1L, b.underrunFilled)
+        assertEquals(0L, b.concealed)
+        // It turns up after all: too late to play, and the buffer grows for next time.
+        b.put(3, data(3))
+        assertEquals(1L, b.lateDropped)
+        assertEquals(4, b.prebufferNow)
+        b.put(4, data(4))
+        assertEquals(4, b.takeValue())
+    }
+
+    @Test
+    fun endOfSpeechDoesNotMakeTheBufferGrow() {
+        val b = JitterBuffer(
+            prebufferFrames = 3, adaptive = true, minPrebuffer = 3, maxPrebuffer = 9,
+            concealUnderrunFrames = 2
+        )
+        repeat(5) { spurt ->
+            val base = spurt * 100
+            for (i in 0..2) b.put(base + i, data(i))
+            repeat(3) { b.take() }
+            repeat(10) { b.take() } // silence after the sentence
+        }
+        assertEquals(3, b.prebufferNow)
+        assertEquals(0L, b.lateDropped)
+    }
+
+    @Test
+    fun packetSizedSettingsSurviveTwoPacketsArrivingTogether() {
+        // The settings the voice engine uses for 3-frame packets.
+        val b = JitterBuffer(
+            prebufferFrames = 3, maxFrames = 18, catchUpExtraFrames = 6,
+            adaptive = true, minPrebuffer = 3, maxPrebuffer = 9, concealUnderrunFrames = 2
+        )
+        for (i in 0..5) b.put(i, data(i)) // two packets at once, as a radio burst delivers them
+        for (i in 0..5) assertEquals(i, b.takeValue())
+        assertEquals(0L, b.skipped)
+    }
 }

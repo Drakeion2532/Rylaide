@@ -48,4 +48,26 @@ class TransportManagerTest {
         backed = true; assertFalse(n.acceptingVoice); assertTrue(n.isUp)
         peers = false; assertFalse(n.isUp); assertFalse(n.send(msg))
     }
+
+    private class FakePath(override var up: Boolean = true, override var backlogBytes: Long = 0L) : InternetPath {
+        val sent = mutableListOf<ByteArray>()
+        override fun start(serverUrl: String, room: String) {}
+        override fun stop() {}
+        override fun reconnectNow() {}
+        override fun send(bytes: ByteArray): Boolean { sent += bytes; return up }
+    }
+
+    @Test fun internetRoadSkipsVoiceWhileItsQueueIsBackedUp() {
+        val path = FakePath()
+        val t = InternetTransport({ path })
+        assertTrue(t.acceptingVoice)
+        path.backlogBytes = InternetTransport.MAX_VOICE_BACKLOG_BYTES + 1
+        assertFalse(t.acceptingVoice)
+        assertTrue(t.isUp)
+        val m = TransportManager(listOf(t))
+        assertEquals(0, m.send(msg, Priority.VOICE))
+        assertEquals(1, m.send(msg, Priority.OTHER))
+        path.backlogBytes = 0
+        assertEquals(1, m.send(msg, Priority.VOICE))
+    }
 }

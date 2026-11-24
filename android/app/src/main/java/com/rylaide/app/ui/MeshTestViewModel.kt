@@ -37,6 +37,8 @@ import java.util.concurrent.atomic.AtomicLong
 class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscoveryManager.Listener {
 
     companion object {
+        private const val MAX_AUDIO_RESTARTS = 5
+        private const val FULL_LOG_LINES = 2000
         /** The free relay for the internet path. A public address, not a key: it only passes on sealed packets. */
         const val DEFAULT_RELAY_URL = "wss://rylaide-relay.shubhanpunde.workers.dev"
     }
@@ -53,6 +55,14 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         private set
 
     val log = mutableStateListOf<String>()
+
+    /**
+     * Every line of this ride, oldest first, with the time, for Copy log. The screen only
+     * shows the newest 60; Build 31 copied just those 60, so the start of a ride (build,
+     * internet status) was missing from the road-test log.
+     */
+    private val fullLog = ArrayList<String>()
+    private val timeFormat = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
 
     val framesSent = AtomicLong(0)
     val framesReceived = AtomicLong(0)
@@ -174,8 +184,16 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
     val encryptionText: String get() = if (!mesh.encrypted) "Encryption: off" else "Encryption: on · forged packets refused: ${mesh.cryptoForged} · repeats dropped: ${mesh.cryptoRepeats}"
     val sessionText: String get() = "Session: ${mesh.sessionState} (offline link ${mesh.offlinePathState}, internet ${mesh.internetPathState})"
 
+    @Volatile private var lastNetwork: Network? = null
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) { mesh.internetReconnect() }
+        override fun onAvailable(network: Network) {
+            // Android reports the current network the moment we start watching. That is
+            // not a change: in Build 31 it cancelled the relay connection that was just
+            // being opened. Only a real switch (Wi-Fi to mobile data and back) reconnects.
+            val before = lastNetwork
+            lastNetwork = network
+            if (before != null && before != network) mesh.internetReconnect()
+        }
     }
     private var networkCallbackSet = false
 
@@ -219,7 +237,9 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
             (if (farthestLine.isNotEmpty()) "\n$farthestLine" else "") +
             "\n" + delayTestText.substringBefore(" One way").substringBefore(" Accuracy") +
             "\n" + internetLine +
-            (if (mesh.voiceSkippedBacklog > 0) "\nOffline link busy: skipped ${mesh.voiceSkippedBacklog} voice packets to stay live" else "")
+            (if (mesh.voiceSkippedBacklog > 0) "\nOffline link busy: skipped ${mesh.voiceSkippedBacklog} voice packets to stay live" else "") +
+            (if (engine.speakerEchoGuard) "\nSpeaker mode: one person talks at a time (stops echo). Use earphones to talk over each other." else "") +
+            (if (audioRestarts > 0) "\nAudio restarted $audioRestarts time(s) after a mic or speaker fault" else "")
 
     /** One line on the internet path for the test panels. */
     val internetLine: String
@@ -313,7 +333,8 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         get() {
             val link = if (mesh.linkRttMs > 0) mesh.linkRttMs / 2 else 100
             val jitter = maxOf(engine.bufferedMs, 40)
-            return 20 + 10 + 20 + link + jitter + engine.playbackBufferMs
+            // 20 frame + 10 encode + 20 decode, plus 40 for the two frames that wait to be packed with a third.
+            return 20 + 10 + 20 + 40 + link + jitter + engine.playbackBufferMs
         }
 
     // ---- delay test: this phone sends beeps, the other phone answers ----
@@ -445,6 +466,28 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         val route = runCatching { com.rylaide.app.audio.AudioRoute.valueOf(audioRoute) }.getOrNull() ?: return
         val (input, output) = routeManager.preferredDevices(route)
         engine.setPreferredDevices(input, output)
+        engine.speakerEchoGuard = route == com.rylaide.app.audio.AudioRoute.PHONE_SPEAKER
+    }
+
+    // ---- Audio self-repair: a dead mic or speaker is restarted instead of riding on silent ----
+    private var audioRestarts = 0
+    private val audioWatchdog = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val problem = engine.failure
+            if (problem != null) {
+                if (audioRestarts < MAX_AUDIO_RESTARTS) {
+                    audioRestarts++
+                    addLog("Audio problem: $problem. Restarting the audio (#$audioRestarts)…")
+                    engine.restart()
+                    applyRoute()
+                } else if (audioRestarts == MAX_AUDIO_RESTARTS) {
+                    audioRestarts++
+                    addLog("Audio problem: $problem. Restarting did not help. Tap End ride, then start again.")
+                }
+            }
+            mainHandler.postDelayed(this, 1000)
+        }
     }
 
     /** Call only after the runtime permissions have been granted. */
@@ -455,9 +498,12 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
      * code and the relay address are replaced so nothing private is shared by accident.
      */
     fun exportLog(): String {
+        val lines = synchronized(fullLog) { fullLog.toList() }
         var text = "Rylaide log (group code and relay address hidden)\n" +
-            "$sessionText\n${mesh.timings.summary(mesh.drops)}\n$internetLine\n$delayTestText\nVoice packets sent ${framesSent.get()}, received ${framesReceived.get()}\n\n" +
-            log.reversed().joinToString("\n")
+            "$sessionText\n${mesh.timings.summary(mesh.drops)}\n$internetLine\n$delayTestText\n" +
+            "Voice packets sent ${framesSent.get()}, received ${framesReceived.get()}\n" +
+            "Speaker echo guard held the mic for ${engine.echoGuardedFrames * 20 / 1000} s · audio restarts: $audioRestarts\n\n" +
+            lines.joinToString("\n")
         if (lastGroupCode.isNotBlank()) text = text.replace(lastGroupCode, "<code>")
         val relay = relayUrl.trim()
         if (relay.isNotBlank()) text = text.replace(relay, "<relay>")
@@ -467,6 +513,9 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
     fun start(groupCode: String, name: String) {
         if (running) return
         lastGroupCode = groupCode
+        synchronized(fullLog) { fullLog.clear() }
+        audioRestarts = 0
+        lastNetwork = null
         val context = getApplication<Application>()
         audioRoute = routeManager.connectBestAvailableRoute().name
         framesSent.set(0)
@@ -491,6 +540,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
             addLog("Ride service could not start: ${t.message}")
         }
         running = true
+        mainHandler.postDelayed(audioWatchdog, 1000)
         farthestLinkedM = 0.0
         startLocation()
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -499,7 +549,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         fun granted(p: String) =
             ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
         addLog(
-            "Build 31, voice sent 3 frames per packet + faster backlog guard + internet status shown + built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
+            "Build 32, speaker echo guard + jitter buffer sized for 3-frame packets + voice handled off the screen thread + smarter backlog guards + audio self-repair + full copied log + Wi-Fi low-latency lock, voice sent 3 frames per packet + faster backlog guard + internet status shown + built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
                 "coarse=${granted(Manifest.permission.ACCESS_COARSE_LOCATION)} " +
                 "fine=${granted(Manifest.permission.ACCESS_FINE_LOCATION)} " +
                 "mic=${granted(Manifest.permission.RECORD_AUDIO)}"
@@ -547,9 +597,13 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
     private fun addLog(line: String) {
         log.add(0, line)
         while (log.size > 60) log.removeAt(log.size - 1)
+        synchronized(fullLog) {
+            fullLog.add(timeFormat.format(java.util.Date()) + "  " + line)
+            if (fullLog.size > FULL_LOG_LINES) fullLog.subList(0, fullLog.size - FULL_LOG_LINES).clear()
+        }
     }
 
-    // ---- MeshDiscoveryManager.Listener (called on the main thread) ----
+    // ---- MeshDiscoveryManager.Listener (onStatus and onPeersChanged on the main thread, onAudioFrame on the network thread) ----
 
     override fun onStatus(message: String) {
         status = message

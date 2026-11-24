@@ -50,8 +50,11 @@ class MeshDiscoveryManager(
 ) {
 
     interface Listener {
+        /** Main thread. */
         fun onStatus(message: String)
+        /** Main thread. */
         fun onPeersChanged(peers: List<Peer>)
+        /** Network thread, not the main thread: must be quick and thread-safe. */
         fun onAudioFrame(fromRiderKey: String, packet: ByteArray)
     }
 
@@ -83,8 +86,9 @@ class MeshDiscoveryManager(
         // Voice packets handed to Nearby but not yet sent. 4 packets = 240 ms of
         // speech; past that, new voice is skipped so the queue never grows into seconds.
         private const val MAX_VOICE_IN_FLIGHT = 4
-        // A packet with no send report after this long is forgotten.
-        private const val IN_FLIGHT_EXPIRY_MS = 1500L
+        // A packet with no send report after this long is forgotten. Build 31 used 1.5 s,
+        // which let a stalled link take 4 more packets every 1.5 s and pile up again.
+        private const val IN_FLIGHT_EXPIRY_MS = 4000L
         private const val RECOVERED_RTT_MS = 400
         private const val POSITION_INTERVAL_MS = 2000L
         private const val POSITION_EXPIRY_MS = 30_000L
@@ -107,6 +111,14 @@ class MeshDiscoveryManager(
 
     private val client: ConnectionsClient = Nearby.getConnectionsClient(context.applicationContext)
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * Voice, names and positions from other riders are checked, decrypted and handed to
+     * the player on this thread. Build 31 did it on the screen's thread, so any busy
+     * moment on screen (the diagnostics list redrawing) held voice back and made it choppy.
+     */
+    private val netThread = android.os.HandlerThread("rylaide-net", android.os.Process.THREAD_PRIORITY_AUDIO).apply { start() }
+    private val netHandler = Handler(netThread.looper)
 
     // A fresh id on every Start, so other phones never mix a restarted rider up with the old one.
     private var riderId: String = UUID.randomUUID().toString().take(6)
@@ -400,6 +412,7 @@ class MeshDiscoveryManager(
         internetEnabled = relayServerUrl.isNotBlank()
         if (relayServerUrl.isNotBlank()) {
             val udp = relayServerUrl.trim().startsWith("udp://")
+            internet.close() // the old link's threads would otherwise stay behind for every ride
             internet = if (udp) UdpLink(internetListener) else InternetLink(internetListener)
             internet.start(relayServerUrl, keys.roomId)
             listener.onStatus("Internet path: connecting to the relay server (" + (if (udp) "UDP, fastest" else "WebSocket") + ")…")
@@ -418,9 +431,11 @@ class MeshDiscoveryManager(
         }
 
         override fun onInternetMessage(bytes: ByteArray) {
-            mainHandler.post { if (running && bytes.size >= 4) when (bytes[0]) {
-                RelayPacket.TYPE_AUDIO, RelayPacket.TYPE_PRESENCE, RelayPacket.TYPE_POSITION -> handleRelayed(INTERNET, bytes)
-            } }
+            if (bytes.size < 4) return
+            when (bytes[0]) {
+                RelayPacket.TYPE_AUDIO, RelayPacket.TYPE_PRESENCE, RelayPacket.TYPE_POSITION ->
+                    netHandler.post { if (running) handleRelayed(INTERNET, bytes) }
+            }
         }
     }
 
@@ -493,6 +508,7 @@ class MeshDiscoveryManager(
     fun stop() {
         running = false
         mainHandler.removeCallbacksAndMessages(null)
+        netHandler.removeCallbacksAndMessages(null)
         client.stopAdvertising()
         client.stopDiscovery()
         client.stopAllEndpoints()
@@ -556,7 +572,11 @@ class MeshDiscoveryManager(
         listOf(
             NearbyTransport(
                 hasPeers = { connected.isNotEmpty() },
-                backedUp = { congested || voiceBacklogFull() },
+                // Once Nearby reports finished sends, the packet count is the exact guard:
+                // at most 4 packets wait, so voice is never more than about 0.25 s behind.
+                // The slow-ping flag is only a fallback for phones that never report. Build 31
+                // used both, so one slow ping muted the offline link for 2 s or more.
+                backedUp = { if (sendReportsSeen) voiceBacklogFull() else congested },
                 sender = { sendVoicePayload(it) }
             ),
             InternetTransport({ internet })
@@ -706,7 +726,10 @@ class MeshDiscoveryManager(
         override fun onDisconnected(endpointId: String) {
             val wasConnected = connected.remove(endpointId) != null
             if (wasConnected) drops++
-            if (wasConnected && connected.isEmpty()) timings.onAllLost()
+            if (wasConnected && connected.isEmpty()) {
+                timings.onAllLost()
+                voiceInFlight.clear() // nothing is waiting to go out any more
+            }
             pending.remove(endpointId)
             notifyPeers()
             val remoteId = discovered[endpointId]
@@ -725,7 +748,8 @@ class MeshDiscoveryManager(
             if (bytes.size < 4) return
             offlineHealth.onPacketReceived()
             when (bytes[0]) {
-                RelayPacket.TYPE_AUDIO, RelayPacket.TYPE_PRESENCE, RelayPacket.TYPE_POSITION -> handleRelayed(endpointId, bytes)
+                RelayPacket.TYPE_AUDIO, RelayPacket.TYPE_PRESENCE, RelayPacket.TYPE_POSITION ->
+                    netHandler.post { if (running) handleRelayed(endpointId, bytes) }
                 TYPE_PING -> {
                     val pong = bytes.copyOf()
                     pong[0] = TYPE_PONG

@@ -18,7 +18,19 @@ interface Transport {
 /** Adapter for the internet paths ([InternetLink], [UdpLink]). */
 class InternetTransport(private val path: () -> InternetPath, override val name: String = "internet") : Transport {
     override val isUp: Boolean get() = path().up
+    /**
+     * A WebSocket never refuses data: on a stalling network it queues it, and the voice
+     * then arrives seconds late. Past about half a second of waiting voice, new voice is
+     * skipped on this road until the queue drains.
+     */
+    override val acceptingVoice: Boolean
+        get() = path().let { it.up && it.backlogBytes <= MAX_VOICE_BACKLOG_BYTES }
     override fun send(bytes: ByteArray): Boolean = path().send(bytes)
+
+    companion object {
+        /** About 0.5 s of voice at 3 frames per packet (roughly 170 bytes, 17 times a second). */
+        const val MAX_VOICE_BACKLOG_BYTES = 1500L
+    }
 }
 
 /** Adapter for the Nearby offline link. The manager passes in what it already knows. */
