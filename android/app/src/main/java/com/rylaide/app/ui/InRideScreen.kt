@@ -29,8 +29,12 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rylaide.app.mesh.MeshDiscoveryManager
 import com.rylaide.app.mesh.SessionState
 import kotlinx.coroutines.delay
+
+/** Amber used for a rider whose signal is fading, same as the "Weak connection" chip. */
+private val WEAK_SIGNAL_COLOR = Color(0xFF9A6200)
 
 /** What the rider sees for each connection state, in plain words. */
 private fun stateLabel(s: SessionState): String = when (s) {
@@ -74,7 +78,7 @@ fun InRideScreen(vm: MeshTestViewModel, rideCode: String, gloveMode: Boolean, on
     }
 
     var state by remember { mutableStateOf(SessionState.CONNECTING) }
-    var riders by remember { mutableStateOf(emptyList<Pair<String, Int>>()) }
+    var riders by remember { mutableStateOf(emptyList<MeshDiscoveryManager.Reach>()) }
     var distance by remember { mutableStateOf("") }
     var farthest by remember { mutableStateOf("") }
     var delayMs by remember { mutableStateOf(0) }
@@ -251,16 +255,21 @@ fun InRideScreen(vm: MeshTestViewModel, rideCode: String, gloveMode: Boolean, on
             if (riders.isEmpty()) {
                 Text("Waiting for riders to join with this code…", color = onSurface.copy(alpha = 0.6f), fontSize = 12.sp)
             }
-            riders.forEach { (name, hops) ->
+            riders.forEach { rider ->
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     RiderAvatar(
-                        initials = name.take(2).uppercase(),
+                        initials = rider.name.take(2).uppercase(),
                         size = avatarSize, surfaceVariant = surfaceVariant, outline = outline
                     )
                     Text(
-                        if (hops <= 1) name.take(8) else "${name.take(6)} · $hops",
+                        if (rider.hops <= 1) rider.name.take(8) else "${rider.name.take(6)} · ${rider.hops}",
                         fontSize = 10.sp, color = onSurface.copy(alpha = 0.6f)
                     )
+                    // Their direct signal is fading (far away or something in the way).
+                    // Voice may soon go through another rider or drop for a moment.
+                    if (rider.weak) {
+                        Text("weak", fontSize = 10.sp, color = WEAK_SIGNAL_COLOR)
+                    }
                 }
             }
         }

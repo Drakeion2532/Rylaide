@@ -23,6 +23,14 @@ class OpusVoiceEncoder {
     }
     private val out = ByteArray(400)
 
+    /** Current bitrate in bits per second. Lowered on a weak link (see VoiceLevel). */
+    var bitrate: Int = BITRATE
+        set(value) {
+            if (value == field) return
+            encoder.bitrate = value
+            field = value
+        }
+
     /** Returns the compressed packet, or null if encoding failed. */
     fun encode(pcm: ShortArray): ByteArray? = try {
         val n = encoder.encode(pcm, 0, IntercomAudioEngine.FRAME_SAMPLES, out, 0, out.size)

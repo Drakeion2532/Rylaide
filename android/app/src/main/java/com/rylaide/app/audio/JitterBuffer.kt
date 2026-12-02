@@ -17,16 +17,16 @@ import java.util.TreeMap
  */
 class JitterBuffer(
     private val prebufferFrames: Int = 3,   // 3 x 20 ms = 60 ms
-    private val maxFrames: Int = 8,          // never hold more than 160 ms, so delay cannot build up
-    private val catchUpExtraFrames: Int = 2, // above prebuffer + this, play faster to shed the extra delay
+    maxFrames: Int = 8,                      // never hold more than 160 ms, so delay cannot build up
+    catchUpExtraFrames: Int = 2,             // above prebuffer + this, play faster to shed the extra delay
     /**
      * Start shallow and only grow when packets actually go missing or arrive late,
      * then shrink again after a long steady stretch. Less delay on a good link,
      * smooth audio on a bad one.
      */
     private val adaptive: Boolean = false,
-    private val minPrebuffer: Int = 2,
-    private val maxPrebuffer: Int = 5,
+    minPrebuffer: Int = 2,
+    maxPrebuffer: Int = 5,
     /**
      * When the buffer runs dry in the middle of speech, fill up to this many frames
      * with the codec's smooth concealment instead of a hard gap. If the missing packet
@@ -42,6 +42,13 @@ class JitterBuffer(
         /** Nothing to play right now (silence). */
         object Nothing : Result()
     }
+
+    // Limits. fitPacketFrames() widens them when a rider starts sending bigger packets.
+    private var maxFrames = maxFrames
+    private var catchUpExtraFrames = catchUpExtraFrames
+    private var minPrebuffer = minPrebuffer
+    private var maxPrebuffer = maxPrebuffer
+    private var packetFrames = 0
 
     private val packets = TreeMap<Long, ByteArray>()
     private var highestSeq = -1L        // highest sequence number seen, unwrapped
@@ -67,6 +74,26 @@ class JitterBuffer(
     /** Frames skipped on purpose to shed delay after a burst of packets. */
     @Volatile var skipped = 0L
         private set
+
+    /**
+     * A rider on a weak link sends more frames per packet (see VoiceLevel). Each limit
+     * scales with the packet size, so one packet always fits and the buffer can wait for
+     * a whole packet before it runs dry. Limits only grow, so a rider whose link keeps
+     * changing does not reset them back and forth during a ride.
+     */
+    @Synchronized
+    fun fitPacketFrames(frames: Int) {
+        if (frames <= packetFrames) return
+        packetFrames = frames
+        minPrebuffer = maxOf(minPrebuffer, frames)
+        maxPrebuffer = maxOf(maxPrebuffer, frames * 3)
+        maxFrames = maxOf(maxFrames, frames * 6)
+        catchUpExtraFrames = maxOf(catchUpExtraFrames, frames * 2)
+        if (target < minPrebuffer) {
+            target = minPrebuffer
+            prebufferNow = target
+        }
+    }
 
     @Synchronized
     fun put(seq16: Int, data: ByteArray) {

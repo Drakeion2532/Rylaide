@@ -311,6 +311,8 @@ class IntercomAudioEngine(
         val stream = peers.getOrPut(riderKey) { PeerStream() }
         val now = System.currentTimeMillis()
         stream.lastHeardMs = now
+        // A rider on a weak link sends bigger packets; make room for a whole one.
+        stream.jitter.fitPacketFrames(frames.size)
         for ((seq, opus) in frames) stream.jitter.put(seq, opus)
         if (now - lastPruneMs > 2000) {
             lastPruneMs = now
@@ -405,10 +407,19 @@ class IntercomAudioEngine(
     }
 
     // Frames waiting to go out together (see VoiceBundle). Only the capture thread touches these.
-    private val bundle = ArrayList<ByteArray>(VoiceBundle.FRAMES_PER_PACKET)
+    private val bundle = ArrayList<ByteArray>(VoiceBundle.MAX_FRAMES)
     private var bundleFirstSeq = 0
 
+    /**
+     * How heavy our outgoing voice is. The mesh lowers it when the offline link is weak
+     * (long range or something in the way), so fewer, smaller packets keep voice coming
+     * through instead of being skipped. Read on the capture thread for every frame.
+     */
+    @Volatile var voiceLevel: VoiceLevel = VoiceLevel.NORMAL
+
     private fun sendFrame(pcm: ShortArray) {
+        val level = voiceLevel
+        encoder.bitrate = level.bitrate
         val opus = encoder.encode(pcm) ?: return
         val seq = sendSeq
         sendSeq = (sendSeq + 1) and 0xFFFF
@@ -420,7 +431,7 @@ class IntercomAudioEngine(
         }
         if (bundle.isEmpty()) bundleFirstSeq = seq
         bundle.add(opus)
-        if (bundle.size >= VoiceBundle.FRAMES_PER_PACKET) flushBundle()
+        if (bundle.size >= level.framesPerPacket) flushBundle()
     }
 
     /** Sends whatever frames are waiting. Called when a bundle is full and as soon as speech stops. */

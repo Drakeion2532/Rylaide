@@ -183,4 +183,34 @@ class JitterBufferTest {
         for (i in 0..5) assertEquals(i, b.takeValue())
         assertEquals(0L, b.skipped)
     }
+
+    @Test
+    fun biggerPacketsRaiseThePrebufferToAWholePacket() {
+        val b = JitterBuffer(prebufferFrames = 3, maxFrames = 18, catchUpExtraFrames = 6,
+            adaptive = true, minPrebuffer = 3, maxPrebuffer = 9)
+        b.fitPacketFrames(5)
+        assertEquals(5, b.prebufferNow)
+        for (i in 0..3) b.put(i, data(i))
+        assertEquals(null, b.takeValue()) // 4 frames are not a whole 5-frame packet yet
+        b.put(4, data(4))
+        assertEquals(0, b.takeValue())
+    }
+
+    @Test
+    fun smallerPacketsDoNotShrinkTheLimits() {
+        val b = JitterBuffer(prebufferFrames = 3, minPrebuffer = 3, maxPrebuffer = 9, adaptive = true)
+        b.fitPacketFrames(5)
+        b.fitPacketFrames(3)
+        b.fitPacketFrames(1) // the last short packet at the end of a sentence
+        assertEquals(5, b.prebufferNow)
+    }
+
+    @Test
+    fun aWholeBigPacketIsNeverTrimmedAsBacklog() {
+        val b = JitterBuffer(prebufferFrames = 3, maxFrames = 8, catchUpExtraFrames = 2,
+            adaptive = true, minPrebuffer = 3, maxPrebuffer = 5)
+        b.fitPacketFrames(5)
+        for (i in 0..9) b.put(i, data(i)) // two 5-frame packets at once
+        assertEquals((0..9).toList(), (0..9).map { b.takeValue() })
+    }
 }

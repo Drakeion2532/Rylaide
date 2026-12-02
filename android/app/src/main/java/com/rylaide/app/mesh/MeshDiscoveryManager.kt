@@ -20,6 +20,8 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import com.rylaide.app.audio.VoiceLevel
+import com.rylaide.app.audio.VoiceLevelPolicy
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -81,6 +83,10 @@ class MeshDiscoveryManager(
         private const val TYPE_PING: Byte = 2
         private const val TYPE_PONG: Byte = 3
         private const val PING_INTERVAL_MS = 2000L
+        /** A direct rider is shown as weak above this round trip... */
+        private const val WEAK_RIDER_RTT_MS = 500
+        /** ...or when no pong has come back from them for this long (two missed pings). */
+        private const val WEAK_RIDER_SILENT_MS = 4500L
         private const val HEALTH_INTERVAL_MS = 1000L
         private const val CONGESTED_RTT_MS = 1000
         // Voice packets handed to Nearby but not yet sent. 4 packets = 240 ms of
@@ -127,7 +133,7 @@ class MeshDiscoveryManager(
     private var presenceSeq = 0
 
     /** A rider we can hear, directly or through other riders. [hops] is 1 for a direct link. */
-    data class Reach(val name: String, val hops: Int)
+    data class Reach(val name: String, val hops: Int, val weak: Boolean = false)
 
     private class ReachEntry(val name: String, val hops: Int, val seenAtMs: Long)
     private val reach = ConcurrentHashMap<Int, ReachEntry>()
@@ -136,11 +142,32 @@ class MeshDiscoveryManager(
     val reachable: List<Reach>
         get() {
             val now = System.currentTimeMillis()
-            return reach.values
-                .filter { now - it.seenAtMs < PRESENCE_EXPIRY_MS }
-                .map { Reach(it.name, it.hops) }
+            return reach.entries
+                .filter { now - it.value.seenAtMs < PRESENCE_EXPIRY_MS }
+                .map { (origin, e) -> Reach(e.name, e.hops, e.hops <= 1 && isWeakDirect(origin)) }
                 .sortedBy { it.hops }
         }
+
+    // ---- Each direct rider's own signal, so the screen can warn before a link drops ----
+    private class EndpointSignal(val rttMs: Int, val atMs: Long)
+    private val endpointSignal = ConcurrentHashMap<String, EndpointSignal>()
+
+    /** A direct rider whose pings come back slowly, or not at all lately: likely far away or behind something. */
+    private fun isWeakDirect(origin: Int): Boolean {
+        val endpoint = connected.keys.firstOrNull { discovered[it]?.hashCode() == origin } ?: return false
+        val sig = endpointSignal[endpoint] ?: return false
+        val silentMs = System.currentTimeMillis() - sig.atMs
+        return sig.rttMs > WEAK_RIDER_RTT_MS || silentMs > WEAK_RIDER_SILENT_MS
+    }
+
+    // ---- How heavy our voice is (see VoiceLevel) ----
+    private val endpointLowBandwidth = ConcurrentHashMap<String, Boolean>()
+    @Volatile private var lastSkipAtMs = 0L
+    private var voicePolicy = VoiceLevelPolicy { android.os.SystemClock.elapsedRealtime() }
+    @Volatile var voiceLevel: VoiceLevel = VoiceLevel.NORMAL
+        private set
+    /** Told when [voiceLevel] changes, so the voice engine can follow it. */
+    @Volatile var onVoiceLevelChanged: ((VoiceLevel) -> Unit)? = null
 
     private fun originKey(origin: Int): String = Integer.toHexString(origin)
 
@@ -310,12 +337,24 @@ class MeshDiscoveryManager(
             if (netUp) internetHealth.onLinkAlive()
             offlinePathState = offlineHealth.evaluate()
             internetPathState = internetHealth.evaluate()
+            updateVoiceLevel()
             val before = sessionState
             sessionState = stateMachine.update(offlinePathState, internetPathState)
             if (sessionState != before) {
                 listener.onStatus("${stamp()} Session: $before -> $sessionState (offline $offlinePathState, internet $internetPathState)")
             }
             mainHandler.postDelayed(this, HEALTH_INTERVAL_MS)
+        }
+    }
+
+    private fun updateVoiceLevel() {
+        val lowBandwidth = connected.keys.any { endpointLowBandwidth[it] == true }
+        val rtt = if (congested) Int.MAX_VALUE else linkRttMs
+        val next = voicePolicy.update(connected.isNotEmpty(), rtt, lowBandwidth, lastSkipAtMs)
+        if (next != voiceLevel) {
+            voiceLevel = next
+            listener.onStatus("${stamp()} Voice: ${next.label}")
+            onVoiceLevelChanged?.invoke(next)
         }
     }
 
@@ -393,6 +432,14 @@ class MeshDiscoveryManager(
         offlineHealth = PathHealth(clockMs)
         internetHealth = PathHealth(clockMs)
         stateMachine = SessionStateMachine(clockMs)
+        voicePolicy = VoiceLevelPolicy(clockMs)
+        lastSkipAtMs = 0L
+        endpointSignal.clear()
+        endpointLowBandwidth.clear()
+        if (voiceLevel != VoiceLevel.NORMAL) {
+            voiceLevel = VoiceLevel.NORMAL
+            onVoiceLevelChanged?.invoke(VoiceLevel.NORMAL)
+        }
         sessionState = SessionState.CONNECTING
         mainHandler.postDelayed(healthTick, HEALTH_INTERVAL_MS)
         mainHandler.postDelayed(pinger, PING_INTERVAL_MS)
@@ -559,6 +606,7 @@ class MeshDiscoveryManager(
         val full = voiceInFlight.size >= MAX_VOICE_IN_FLIGHT
         if (full) {
             voiceSkippedBacklog++
+            lastSkipAtMs = android.os.SystemClock.elapsedRealtime()
             if (now - backlogNoticeAtMs > 5000) {
                 backlogNoticeAtMs = now
                 mainHandler.post { listener.onStatus("Offline link busy: skipped some voice to stay live (${voiceSkippedBacklog} packets so far)") }
@@ -702,6 +750,7 @@ class MeshDiscoveryManager(
                 retryAttempts.remove(endpointId)
                 val name = names[endpointId] ?: endpointId
                 connected[endpointId] = name
+                endpointSignal[endpointId] = EndpointSignal(0, System.currentTimeMillis())
                 timings.onLinked()
                 val seconds = (System.currentTimeMillis() - startedAtMs) / 1000
                 if (!firstConnectionLogged) {
@@ -721,10 +770,13 @@ class MeshDiscoveryManager(
         override fun onBandwidthChanged(endpointId: String, info: BandwidthInfo) {
             // Shows whether the link moved from slow Bluetooth to faster Wi-Fi.
             listener.onStatus("Link speed code for ${names[endpointId] ?: endpointId}: ${info.quality} (1 low, 2 medium, 3 high)")
+            endpointLowBandwidth[endpointId] = info.quality == 1 // 1 = low (Bluetooth)
         }
 
         override fun onDisconnected(endpointId: String) {
             val wasConnected = connected.remove(endpointId) != null
+            endpointSignal.remove(endpointId)
+            endpointLowBandwidth.remove(endpointId)
             if (wasConnected) drops++
             if (wasConnected && connected.isEmpty()) {
                 timings.onAllLost()
@@ -757,7 +809,9 @@ class MeshDiscoveryManager(
                 }
                 TYPE_PONG -> if (bytes.size >= 9) {
                     val sentAt = java.nio.ByteBuffer.wrap(bytes, 1, 8).long
-                    recordRtt(((System.nanoTime() - sentAt) / 1_000_000L).toInt())
+                    val ms = ((System.nanoTime() - sentAt) / 1_000_000L).toInt()
+                    recordRtt(ms)
+                    endpointSignal[endpointId] = EndpointSignal(ms, System.currentTimeMillis())
                 }
             }
         }

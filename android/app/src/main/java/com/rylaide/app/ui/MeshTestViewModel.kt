@@ -73,6 +73,11 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         framesSent.incrementAndGet()
     }
 
+    init {
+        // Lighter voice when the offline link is weak (long range or something in the way).
+        mesh.onVoiceLevelChanged = { engine.voiceLevel = it }
+    }
+
     val currentLevel: Double get() = engine.vad.lastRms
     val concealedFrames: Long get() = engine.concealedFrames
     val lateFrames: Long get() = engine.lateFrames
@@ -83,11 +88,13 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
             val list = mesh.reachable
             if (list.isEmpty()) return "none yet"
             return list.joinToString(", ") {
-                if (it.hops == 1) "${it.name} (direct)" else "${it.name} (${it.hops} hops)"
+                if (it.hops == 1) "${it.name} (direct${if (it.weak) ", weak signal" else ""})" else "${it.name} (${it.hops} hops)"
             }
         }
-    /** Riders we can hear (name, hops). 1 hop means direct. */
-    val reachableRiders: List<Pair<String, Int>> get() = mesh.reachable.map { it.name to it.hops }
+    /** Riders we can hear. hops 1 means direct; weak means their direct signal is fading. */
+    val reachableRiders: List<MeshDiscoveryManager.Reach> get() = mesh.reachable
+    /** What the voice is set to right now, e.g. "weak link: lighter voice (12 kbps)". */
+    val voiceLevelText: String get() = "Voice: " + mesh.voiceLevel.label
 
     /** Address of the relay server for the internet path, e.g. wss://rylaide-relay.you.workers.dev. Empty = offline only. */
     var relayUrl by mutableStateOf(
@@ -234,6 +241,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
     /** The few numbers a range test needs, shown at the top of Diagnostics so nobody has to scroll. */
     val testSummary: String
         get() = mesh.timings.summary(mesh.drops) +
+            "\n" + voiceLevelText +
             (if (farthestLine.isNotEmpty()) "\n$farthestLine" else "") +
             "\n" + delayTestText.substringBefore(" One way").substringBefore(" Accuracy") +
             "\n" + internetLine +
@@ -549,7 +557,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         fun granted(p: String) =
             ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
         addLog(
-            "Build 32, speaker echo guard + jitter buffer sized for 3-frame packets + voice handled off the screen thread + smarter backlog guards + audio self-repair + full copied log + Wi-Fi low-latency lock, voice sent 3 frames per packet + faster backlog guard + internet status shown + built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
+            "Build 33, lighter voice on a weak link + weak-signal warning per rider, speaker echo guard + jitter buffer sized for 3-frame packets + voice handled off the screen thread + smarter backlog guards + audio self-repair + full copied log + Wi-Fi low-latency lock, voice sent 3 frames per packet + faster backlog guard + internet status shown + built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
                 "coarse=${granted(Manifest.permission.ACCESS_COARSE_LOCATION)} " +
                 "fine=${granted(Manifest.permission.ACCESS_FINE_LOCATION)} " +
                 "mic=${granted(Manifest.permission.RECORD_AUDIO)}"
