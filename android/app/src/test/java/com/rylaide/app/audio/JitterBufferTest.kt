@@ -249,4 +249,46 @@ class JitterBufferTest {
         assertEquals(6, b.takeValue())
         assertEquals(0L, b.concealed)
     }
+
+    // ---- Build 35: depth from measured jitter, and waiting for late words ----
+
+    private fun measuredBuffer() = JitterBuffer(
+        prebufferFrames = 3, maxFrames = 18, catchUpExtraFrames = 6, adaptive = true,
+        minPrebuffer = 3, maxPrebuffer = 9, concealUnderrunFrames = 2, startAnywayTicks = 10, measured = true
+    )
+
+    /** Packet of 3 frames starting at [first], arriving at [at] ms. */
+    private fun JitterBuffer.packet(first: Int, at: Long) {
+        arrived(first, 3, at)
+        for (i in 0 until 3) put(first + i, data((first + i) and 0xFF))
+    }
+
+    @Test
+    fun aSteadyLinkKeepsTheBufferShallow() {
+        val b = measuredBuffer()
+        // Frames numbered by time: packet n carries frames 3n..3n+2 and is sent when 3n+2 is captured.
+        for (n in 0 until 50) b.packet(3 * n, (3 * n + 2) * 20L + 30)
+        assertEquals(3, b.prebufferNow)
+    }
+
+    @Test
+    fun aJitteryLinkMakesItDeeperAndACalmLinkShallowAgain() {
+        val b = measuredBuffer()
+        for (n in 0 until 40) b.packet(3 * n, (3 * n + 2) * 20L + 30 + (if (n % 2 == 1) 60 else 0))
+        assertEquals(6, b.prebufferNow)          // 60 ms of jitter = 3 more frames
+        for (n in 40 until 300) b.packet(3 * n, (3 * n + 2) * 20L + 30)
+        assertEquals(3, b.prebufferNow)          // the jitter left the 4 s window
+    }
+
+    @Test
+    fun lateWordsAreWaitedForNotThrownAway() {
+        val b = measuredBuffer()
+        b.packet(0, 70)
+        assertEquals(0, b.takeValue()); assertEquals(1, b.takeValue()); assertEquals(2, b.takeValue())
+        repeat(4) { assertEquals(-1, b.takeValue()) } // the next packet is 80 ms late: smooth fill, keep our place
+        b.packet(3, 210)
+        assertEquals(3, b.takeValue())                 // and the late words still play
+        assertEquals(4L, b.stretched)
+        assertEquals(0L, b.lateDropped)
+    }
 }

@@ -61,7 +61,8 @@ class LevelPolicy {
 
 // ---- JitterBuffer (audio/JitterBuffer.kt), with the ride settings ----
 class Jitter {
-  constructor(fixed = false) {
+  constructor(fixed = false, smart = false) {
+    this.smart = smart; this.offs = []; this.stretch = 0; this.stretched = 0; // smart = Build 35 buffer
     this.fixed = fixed; this.wait = 0; this.stale = 0; // fixed = Build 34 jitter fixes
     this.pre = 3; this.maxFrames = 18; this.catchUp = 6; this.minPre = 3; this.maxPre = 9; this.conceal = 2;
     this.packetFrames = 0; this.target = 3; this.resumeAt = -1; this.packets = new Map(); this.highest = -1; this.next = -1;
@@ -80,7 +81,19 @@ class Jitter {
     const s = this.highest + diff; if (s > this.highest) this.highest = s; return s;
   }
   markResume(s16) { if (this.highest < 0) return; this.resumeAt = this.unwrap(s16); }
-  grow() { this.good = 0; if (this.target < this.maxPre) this.target++; }
+  grow() { this.good = 0; if (!this.smart && this.target < this.maxPre) this.target++; }
+  /** Build 35: called once per packet with its first frame number and the arrival time. */
+  arrived(s16, now, frames) {
+    if (!this.smart) return;
+    const s = (this.highest < 0 ? s16 : this.unwrapPeek(s16)) + frames - 1; // last frame: sent right after it was captured
+    this.offs.push([now, now - s * 20]);
+    while (this.offs.length && now - this.offs[0][0] > 4000) this.offs.shift();
+    const v = this.offs.map(o => o[1]); const base = Math.min(...v);
+    const j = v.map(x => x - base).sort((a, b) => a - b);
+    const p95 = j[Math.min(j.length - 1, Math.floor(j.length * 0.95))];
+    this.target = Math.max(this.minPre, Math.min(this.maxPre, frames + Math.ceil(p95 / 20)));
+  }
+  unwrapPeek(s16) { const diff = ((((s16 - (this.highest & 0xFFFF)) + 32768) & 0xFFFF) - 32768); return this.highest + diff; }
   put(s16, data) {
     const s = this.unwrap(s16);
     if (this.playing && s < this.next) { this.late++; this.grow(); return; }
@@ -100,14 +113,17 @@ class Jitter {
     const d = this.packets.get(this.next);
     if (d !== undefined) {
       this.packets.delete(this.next); this.next++; this.empty = 0; this.good++;
-      if (this.good >= 500 && this.target > this.minPre) { this.target--; this.good = 0; }
-      if (this.packets.size > this.target + this.catchUp && this.packets.size && this.firstKey() === this.next) {
+      if (!this.smart && this.good >= 500 && this.target > this.minPre) { this.target--; this.good = 0; }
+      this.stretch = 0;
+      const extra = this.smart ? Math.max(2, this.packetFrames) : this.catchUp; // Build 35 sheds waiting delay sooner
+      if (this.packets.size > this.target + extra && this.packets.size && this.firstKey() === this.next) {
         this.packets.delete(this.next); this.next++; this.skipped++;
       }
       return d;
     }
     if (this.packets.size) { this.next++; this.concealed++; this.grow(); return 'miss'; }
     this.empty++;
+    if (this.smart && this.stretch < 8 && this.empty <= 8) { this.stretch++; this.stretched++; return 'miss'; } // wait up to 160 ms for late words
     if (this.empty <= this.conceal) { this.next++; this.filled++; return 'miss'; }
     if (this.empty > 5) { this.playing = false; this.highest = -1; this.next = -1; this.resumeAt = -1; }
     return null;
@@ -183,7 +199,25 @@ class Backlog {
   forget(r) { for (const [id, e] of this.m) { e.pending.delete(r); if (!e.pending.size) this.m.delete(id); } }
 }
 
+// ---- A road as a polyline; at(s) gives the point s metres along it ----
+function Route(pts) {
+  const seg = []; let L = 0;
+  for (let i = 1; i < pts.length; i++) { const d = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); seg.push([L, d, pts[i - 1], pts[i]]); L += d; }
+  return { length: L, pts, at(s) {
+    for (const [a, d, p, q] of seg) if (s <= a + d) { const t = d ? (s - a) / d : 0; return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]; }
+    return pts[pts.length - 1];
+  } };
+}
+
 // ---- Geometry: does the line between two riders cross an obstacle? ----
+function segHitsCircle(ax, ay, bx, by, c) {
+  const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1;
+  let t = ((c.cx - ax) * dx + (c.cy - ay) * dy) / L2; t = Math.max(0, Math.min(1, t));
+  const px = ax + t * dx - c.cx, py = ay + t * dy - c.cy;
+  return px * px + py * py < c.r * c.r;
+}
+function inRect(p, o) { return p.x >= o.x && p.x <= o.x + o.w && p.y >= o.y && p.y <= o.y + o.h; }
+function segHits(ax, ay, bx, by, o) { return o.r ? segHitsCircle(ax, ay, bx, by, o) : segHitsRect(ax, ay, bx, by, o); }
 function segHitsRect(ax, ay, bx, by, r) {
   // Liang-Barsky clip of segment against rect
   let t0 = 0, t1 = 1; const dx = bx - ax, dy = by - ay;
@@ -209,10 +243,13 @@ class World {
     this.now = 0;
     this.obstacles = obstacles.map(o => Object.assign({}, o));
     this.events = [];
+    this.route = opts.route ? Route(opts.route) : null;
     this.riders = riders.map((r, i) => ({
+      s: r.s || 0, v: r.v || 0, vVar: r.vVar != null ? r.vVar : 0.15, vPhase: i * 1.7,
+      netPeriod: r.netPeriod || 0, netOn: r.netOn != null ? r.netOn : 1, netAlways: !!r.internet,
       i, name: r.name, x: r.x, y: r.y, vx: r.vx || 0, vy: r.vy || 0, internet: !!r.internet, talks: r.talks !== false,
       talkOffset: r.talkOffset != null ? r.talkOffset : i * 1300,
-      router: new Router(1000 + i, 128, (opts.build || 33) >= 34 ? 1000 : 0), policy: new LevelPolicy((opts.build || 33) >= 34 ? 3 : 2), level: 0, levelChanges: 0, levelTime: [0, 0, 0, 0],
+      router: new Router(i, 128, (opts.build || 33) >= 34 ? 1000 : 0), policy: new LevelPolicy((opts.build || 33) >= 34 ? 3 : 2), level: 0, levelChanges: 0, levelTime: [0, 0, 0, 0],
       seq: 0, bundle: [], bundleFirst: 0, inFlight: new Map(), backlog: new Backlog(), slowSkips: 0, relaySkips: 0, payloadId: 0, lastSkip: 0, skipped: 0,
       rttWin: [], congested: false, health: new Health(), presenceSeq: 0, reach: new Map(),
       jit: new Map(), // origin -> Jitter
@@ -227,7 +264,7 @@ class World {
     }
     this.pairs = new Map(); // "a-b" (a<b) -> connection
     for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
-      this.pairs.set(a + '-' + b, { a, b, state: 'DOWN', until: 0, lastOkMs: 0, attempts: 0, retryAt: 0, sig: new Map(), drops: 0, downAt: -1, recoveries: [], margin: 0, mode: 'bt', everUp: false, rtt: [0, 0], pongAt: [0, 0] });
+      this.pairs.set(a + '-' + b, { a, b, state: 'DOWN', until: 0, lastOkMs: 0, attempts: 0, retryAt: 0, sig: new Map(), drops: 0, downAt: -1, recoveries: [], lags: [], availSince: -1, margin: 0, mode: 'bt', everUp: false, rtt: [0, 0], pongAt: [0, 0] });
     }
     this.net = []; // internet packets in flight
   }
@@ -240,7 +277,10 @@ class World {
     const A = this.riders[a], B = this.riders[b], R = this.radio;
     const d = Math.max(1, Math.hypot(A.x - B.x, A.y - B.y));
     let loss = 40 + 10 * R.pathExp * Math.log10(d) + R.bodyDb;
-    for (const o of this.obstacles) if (segHitsRect(A.x, A.y, B.x, B.y, o)) loss += o.db;
+    for (const o of this.obstacles) {
+      if (o.insideOk && inRect(A, o) && inRect(B, o)) continue; // both inside a tunnel: it carries the signal
+      if (segHits(A.x, A.y, B.x, B.y, o)) loss += o.db;
+    }
     return R.budgetDb - loss;
   }
   modeFor(m) { const R = this.radio; return m > R.wifiAboveDb ? 'wifi' : m > R.btBelowDb ? 'medium' : 'bt'; }
@@ -263,20 +303,36 @@ class World {
           this.log(`${this.riders[p.a].name} and ${this.riders[p.b].name} lost their link (${m.toFixed(0)} dB). Reconnecting…`);
         }
       } else if (p.state === 'DOWN') {
+        if (alive && p.availSince < 0) p.availSince = this.now; else if (!alive) p.availSince = -1;
         if (m > R.discoverAboveDb && this.now >= p.retryAt) {
           p.state = 'CONNECTING';
           p.until = this.now + R.connectMinMs + this.rng() * (R.connectMaxMs - R.connectMinMs);
         }
       } else if (p.state === 'CONNECTING') {
+        if (alive && p.availSince < 0) p.availSince = this.now;
         if (!alive) { p.state = 'DOWN'; p.attempts++; p.retryAt = this.now + this.retryDelay(p); }
         else if (this.now >= p.until) {
           p.state = 'UP'; p.lastOkMs = this.now; p.everUp = true;
           p.pongAt = [this.now, this.now];
           if (p.downAt >= 0) { p.recoveries.push((this.now - p.downAt) / 1000); p.downAt = -1; }
+          if (p.availSince >= 0) { p.lags.push((this.now - p.availSince) / 1000); }
+          p.availSince = -1;
           this.log(`${this.riders[p.a].name} and ${this.riders[p.b].name} connected (${MODES[p.mode].label}, ${m.toFixed(0)} dB)`);
         }
       }
     }
+  }
+  /** Which riders could reach each other right now if the app were perfect (radio or both on data). */
+  physicalReach() {
+    const n = this.riders.length, R = this.radio, comp = new Array(n).fill(-1);
+    let c = 0;
+    for (let i = 0; i < n; i++) if (comp[i] < 0) {
+      const st = [i]; comp[i] = c;
+      while (st.length) { const a = st.pop(); for (let b = 0; b < n; b++) if (comp[b] < 0 && this.pair(a, b).margin > R.dropBelowDb) { comp[b] = c; st.push(b); } }
+      c++;
+    }
+    const net = this.riders.filter(r => r.internet).map(r => comp[r.i]);
+    return (a, b) => comp[a] === comp[b] || (net.includes(comp[a]) && net.includes(comp[b]));
   }
   retryDelay(p) { // ReconnectPolicy.delayMs for the phone that asks first
     return Math.min(1000 + p.attempts * 500, 4000) + this.rng() * 400;
@@ -354,8 +410,9 @@ class World {
     }
     const hops = DEFAULT_TTL - pkt.ttl + 1;
     if (pkt.kind === 'presence') { r.reach.set(pkt.origin, { hops: from < 0 ? 0 : hops, at: this.now }); return; }
-    let j = r.jit.get(pkt.origin); if (!j) { j = new Jitter(this.build >= 34); r.jit.set(pkt.origin, j); }
+    let j = r.jit.get(pkt.origin); if (!j) { j = new Jitter(this.build >= 34, this.build >= 35); r.jit.set(pkt.origin, j); }
     j.fit(pkt.frames);
+    j.arrived(pkt.seq, this.now, pkt.frames);
     if (this.build >= 34 && pkt.afterPause) j.markResume(pkt.seq);
     for (let i = 0; i < pkt.frames; i++) j.put((pkt.seq + i) & 0xFFFF, { cap: pkt.cap[i], net: from < 0, hops });
   }
@@ -364,8 +421,22 @@ class World {
   step() {
     const now = this.now, n = this.riders.length;
     if (now % 100 === 0) {
-      for (const r of this.riders) { r.x += r.vx * 0.1; r.y += r.vy * 0.1; }
+      for (const r of this.riders) {
+        if (this.route && r.v) {
+          // Follow the road, speed drifting +-vVar over about a minute (traffic, bends).
+          const v = r.v * (1 + r.vVar * Math.sin(now / 9000 + r.vPhase) * Math.sin(now / 23000 + r.vPhase * 2));
+          r.s = Math.min(this.route.length, r.s + v * 0.1);
+          const p = this.route.at(r.s); r.x = p[0]; r.y = p[1];
+        } else { r.x += r.vx * 0.1; r.y += r.vy * 0.1; }
+        if (r.netPeriod) r.internet = r.netAlways && ((now / 1000 + r.i * 7) % r.netPeriod) < r.netPeriod * r.netOn;
+      }
+      for (const o of this.obstacles) if (o.vx) {
+        o.x += o.vx * 0.1;
+        if (o.wrap) { if (o.x > o.wrap[1]) o.x = o.wrap[0]; if (o.x < o.wrap[0]) o.x = o.wrap[1]; }
+        if (o.r) o.cx = o.x;
+      }
       this.stepConnections();
+      this.physReach = this.physicalReach();
     }
     // Radio: each directed link sends one payload at a time
     for (const l of this.links) {
@@ -414,6 +485,7 @@ class World {
           if (!r.bundle.length) { r.bundleFirst = s; r.afterPause = r.lastSent == null || s !== ((r.lastSent + 1) & 0xFFFF); }
           r.lastSent = s;
           r.bundle.push(now); r.spoken++;
+          if (this.physReach) for (const o of this.riders) if (o !== r && this.physReach(r.i, o.i)) { r.reachSpoken = r.reachSpoken || new Map(); r.reachSpoken.set(o.i, (r.reachSpoken.get(o.i) || 0) + 1); r.reachCap = r.reachCap || new Set(); r.reachCap.add(now * 8 + o.i); }
           if (r.bundle.length >= LEVELS[r.level].fpp) this.flush(r);
         } else this.flush(r);
         for (const [origin, j] of r.jit) {
@@ -421,7 +493,7 @@ class World {
           const before = j.concealed + j.filled;
           const d = j.take();
           if (d && d !== 'miss') {
-            st.heard++; const del = now - d.cap + 10; if (del <= 800) st.onTime++; st.delaySum += del; if (del > st.delayMax) st.delayMax = del;
+            st.heard++; const del = now - d.cap + 10; if (del <= 800) { st.onTime++; if (this.trackFrames) this.onTimeSet.add(d.cap * 8 + r.i); const sp = this.riders[origin]; if (sp.reachCap && sp.reachCap.has(d.cap * 8 + r.i)) st.onTimeReach = (st.onTimeReach || 0) + 1; } st.delaySum += del; if (del > st.delayMax) st.delayMax = del;
             if (d.net) st.viaNet++; st.hopsLast = d.net ? 0 : d.hops;
           }
           const speakerTalking = now >= 5300 && this.isTalking(this.riders[origin], now - 300);
@@ -489,7 +561,9 @@ class World {
     for (const r of this.riders) for (const s of this.riders) {
       if (r === s || !s.talks || !s.spoken) continue;
       const st = r.stats.get(s.i) || { heard: 0, gaps: 0, delaySum: 0, delayMax: 0, viaNet: 0 };
-      rows.push({ listener: r.name, speaker: s.name, heardPct: 100 * st.heard / s.spoken, onTimePct: 100 * (st.onTime || 0) / s.spoken, gaps: st.gaps,
+      const rs = s.reachSpoken ? (s.reachSpoken.get(r.i) || 0) : 0;
+      rows.push({ listener: r.name, speaker: s.name, heardPct: 100 * st.heard / s.spoken, onTimePct: 100 * (st.onTime || 0) / s.spoken,
+        reachPct: 100 * rs / s.spoken, onTimeReachPct: rs ? 100 * (st.onTimeReach || 0) / rs : null, gaps: st.gaps,
         delay: st.heard ? st.delaySum / st.heard : 0, delayMax: st.delayMax, viaNetPct: st.heard ? 100 * st.viaNet / st.heard : 0 });
     }
     return rows;
@@ -498,9 +572,11 @@ class World {
   /** Problems the run uncovered, in plain words. */
   findings() {
     const f = [];
-    for (const l of this.links) if (l.maxWait > 1500) {
+    for (const l of this.links) if (l.maxWait > (this.build >= 34 ? 3000 : 1500)) {
       const A = this.riders[l.a].name, B = this.riders[l.b].name;
-      f.push({ key: 'queue', sev: 2, text: `Voice from ${A} to ${B} queued up to ${(l.maxWait / 1000).toFixed(1)} s on their link. The backlog guard counts a packet as sent once the fastest rider has it, so a slow rider's queue can grow while the others are fine.` });
+      f.push(this.build >= 34
+        ? { key: 'queue', sev: 1, text: `The link from ${A} to ${B} stalled for up to ${(l.maxWait / 1000).toFixed(1)} s (weak signal). Old voice from it is dropped, not played late; other riders relay meanwhile.` }
+        : { key: 'queue', sev: 2, text: `Voice from ${A} to ${B} queued up to ${(l.maxWait / 1000).toFixed(1)} s on their link. The backlog guard counts a packet as sent once the fastest rider has it, so a slow rider's queue can grow while the others are fine.` });
     }
     for (const p of this.pairs.values()) {
       const slow = p.recoveries.filter(x => x > 10);
@@ -520,6 +596,6 @@ class World {
   }
 }
 
-const api = { World, LEVELS, MODES, RADIO, Jitter, Router, LevelPolicy };
+const api = { Route, World, LEVELS, MODES, RADIO, Jitter, Router, LevelPolicy };
 if (typeof module !== 'undefined') module.exports = api; else root.RylaideSim = api;
 })(this);

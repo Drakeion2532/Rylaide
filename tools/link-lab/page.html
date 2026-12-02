@@ -75,7 +75,7 @@ summary{font-weight:600;cursor:pointer;min-height:32px}
   <div class="top">
     <div>
       <h1>Rylaide link lab</h1>
-      <p>Drag riders and obstacles on the road. Every phone runs the app's own voice, relay and reconnect rules from Build 34. Only the radio is simulated. Riders take turns to talk, with short pauses like real speech.</p>
+      <p>Drag riders and obstacles on the road. Every phone runs the app's own voice, relay and reconnect rules from Build 35. Only the radio is simulated. Riders take turns to talk, with short pauses like real speech.</p>
     </div>
     <div class="clock" id="clock" aria-live="off">0:00</div>
   </div>
@@ -88,7 +88,8 @@ summary{font-weight:600;cursor:pointer;min-height:32px}
     <select id="build" aria-label="App build">
       <option value="32">Build 32 (fixed voice)</option>
       <option value="33">Build 33 (on GitHub now)</option>
-      <option value="34" selected>Build 34 (new fixes)</option>
+      <option value="34">Build 34</option>
+      <option value="35" selected>Build 35 (newest)</option>
     </select>
     <button id="reset">Restart</button>
     <button id="addR">Add rider</button>
@@ -147,7 +148,19 @@ summary{font-weight:600;cursor:pointer;min-height:32px}
 const S = RylaideSim;
 const NAMES = ['Asha', 'Ravi', 'Meera', 'Kabir', 'Isha', 'Dev'];
 const OBS = { truck: { w: 12, h: 4, db: 12, label: 'Truck' }, wall: { w: 3, h: 40, db: 15, label: 'Wall' }, building: { w: 40, h: 40, db: 25, label: 'Building' }, hill: { w: 60, h: 60, db: 35, label: 'Hill' } };
+function switchbacks(legs = 6, len = 160, gapY = 35) {
+  const pts = [[0, 0]], obs = [];
+  for (let k = 0; k < legs; k++) { const y = k * gapY, x = k % 2 ? 0 : len; pts.push([x, y], [x, y + gapY]); obs.push({ x: 8, y: y + 7, w: len - 16, h: gapY - 14, db: 25, label: 'Hillside' }); }
+  return { route: pts, obs };
+}
+function aroundMountain() { const pts = []; for (let a = 0; a <= Math.PI * 1.8; a += Math.PI / 36) pts.push([130 * Math.cos(a), 130 * Math.sin(a)]); return { route: pts, obs: [{ x: -105, y: -105, w: 210, h: 210, cx: 0, cy: 0, r: 105, db: 40, label: 'Mountain' }] }; }
+const conv = (n, gap, v, extra) => Array.from({ length: n }, (_, i) => Object.assign({ s: (n - 1 - i) * gap, v }, extra || {}));
 const PRESETS = [
+  { name: 'Ghat switchbacks, 4 riders', ...switchbacks(), riders: conv(4, 50, 8) },
+  { name: 'Road round a mountain, 3 riders', ...aroundMountain(), riders: conv(3, 80, 7) },
+  { name: 'Tunnel 300 m, convoy of 3', route: [[0, 0], [3000, 0]], riders: conv(3, 60, 12), obs: [{ x: 600, y: -40, w: 300, h: 80, db: 45, insideOk: true, label: 'Tunnel' }] },
+  { name: 'Leader and sweep, patchy data', route: [[0, 0], [6000, 0]], riders: [{ s: 280, v: 13, internet: true, netPeriod: 60, netOn: 0.6 }, { s: 0, v: 13, internet: true, netPeriod: 45, netOn: 0.6 }], obs: [] },
+  { name: 'Convoy of 6 spreading out', route: [[0, 0], [9000, 0]], riders: conv(6, 30, 0).map((r, i) => Object.assign(r, { v: 13 + i * 0.9 })), obs: [] },
   { name: 'Two riders drifting apart', riders: [{ x: 0, y: 0 }, { x: 40, y: 0, vx: 2.5 }], obs: [] },
   { name: 'Truck between two riders', riders: [{ x: 0, y: 0 }, { x: 80, y: 0 }], obs: [{ x: 34, y: -2, ...OBS.truck }] },
   { name: 'Round the corner (relay)', riders: [{ x: 0, y: 0 }, { x: 60, y: 0 }, { x: 60, y: 90 }], obs: [{ x: 15, y: 20, w: 30, h: 60, db: 25, label: 'Building' }] },
@@ -162,18 +175,22 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;'
 
 function loadPreset(i) {
   const p = PRESETS[i];
-  layout = { riders: p.riders.map((r, k) => Object.assign({ name: NAMES[k], talks: true }, r)), obs: p.obs.map(o => Object.assign({}, o)) };
+  layout = { route: p.route || null, riders: p.riders.map((r, k) => Object.assign({ name: NAMES[k], talks: true }, r)), obs: p.obs.map(o => Object.assign({}, o)) };
   restart(true);
 }
 function restart(fit) {
-  world = new S.World(layout.riders, layout.obs, { build: +$('build').value, seed: 7, radio, allTalk: $('allTalk').checked });
+  world = new S.World(layout.riders, layout.obs, { build: +$('build').value, seed: 7, radio, allTalk: $('allTalk').checked, route: layout.route });
+  if (layout.route) world.run(100); // place riders on the road
   if (fit) { follow = true; fitView(); }
   sel = null; renderEditor();
 }
 function fitView() {
   const src = world ? world.riders : layout.riders;
-  const pts = src.map(r => [r.x + (r.vx || 0) * 30, r.y]).concat(src.map(r => [r.x, r.y]));
-  layout.obs.forEach(o => pts.push([o.x, o.y], [o.x + o.w, o.y + o.h]));
+  const pts = [];
+  src.forEach(r => { if (r.x != null) pts.push([r.x, r.y], [r.x + (r.vx || 0) * 30, r.y]); });
+  // Short winding roads (ghats) fit whole; long straight roads follow the riders.
+  if (layout.route && layout.route.length > 2) layout.route.forEach(q => pts.push(q));
+  if (!pts.length) pts.push([0, 0]);
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const fig = $('fig'), W = fig.clientWidth, H = fig.clientHeight;
   const spanX = Math.max(120, Math.max(...xs) - Math.min(...xs) + 80), spanY = Math.max(120, Math.max(...ys) - Math.min(...ys) + 80);
@@ -194,13 +211,16 @@ function draw() {
   const [x0, y0] = toM(0, 0), [x1, y1] = toM(W, H);
   for (let x = Math.floor(x0 / 50) * 50; x < x1; x += 50) { const [px] = toPx(x, 0); ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke(); }
   for (let y = Math.floor(y0 / 50) * 50; y < y1; y += 50) { const [, py] = toPx(0, y); ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(W, py); ctx.stroke(); }
-  const [, ry] = toPx(0, 0), roadH = Math.max(18, 14 * view.s);
-  ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.fillRect(0, ry - roadH / 2, W, roadH);
-  ctx.strokeStyle = 'rgba(243,239,228,.55)'; ctx.setLineDash([14, 12]); ctx.beginPath(); ctx.moveTo(0, ry); ctx.lineTo(W, ry); ctx.stroke(); ctx.setLineDash([]);
+  const roadW = Math.max(12, 8 * view.s);
+  const road = world.route ? world.route.pts : [[x0 - 10, 0], [x1 + 10, 0]];
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = roadW; ctx.beginPath(); road.forEach((q, k) => { const [px, py] = toPx(q[0], q[1]); k ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }); ctx.stroke();
+  ctx.strokeStyle = 'rgba(243,239,228,.55)'; ctx.lineWidth = 1.5; ctx.setLineDash([14, 12]); ctx.stroke(); ctx.setLineDash([]);
   // obstacles
   for (const o of world.obstacles) {
+    ctx.fillStyle = sel && sel.kind === 'o' && world.obstacles[sel.i] === o ? 'rgba(232,163,61,.55)' : o.insideOk ? 'rgba(90,96,108,.55)' : 'rgba(120,126,138,.75)';
+    if (o.r) { const [cx, cy] = toPx(o.cx, o.cy); ctx.beginPath(); ctx.arc(cx, cy, o.r * view.s, 0, 7); ctx.fill(); ctx.fillStyle = '#f3efe4'; ctx.font = '600 12px Barlow'; ctx.fillText(`${o.label} −${o.db} dB`, cx - 40, cy); continue; }
     const [px, py] = toPx(o.x, o.y), w = o.w * view.s, h = o.h * view.s;
-    ctx.fillStyle = sel && sel.kind === 'o' && world.obstacles[sel.i] === o ? 'rgba(232,163,61,.55)' : 'rgba(120,126,138,.75)';
     ctx.fillRect(px, py, Math.max(w, 4), Math.max(h, 4));
     ctx.fillStyle = '#f3efe4'; ctx.font = '600 12px Barlow'; ctx.fillText(`${o.label} −${o.db} dB`, px, py - 5);
   }
@@ -294,14 +314,14 @@ function renderRadio() {
 // ---- Compare builds ----
 $('compare').onclick = () => {
   syncLayout();
-  const out = [32, 33, 34].map(b => {
-    const w = new S.World(layout.riders, world.obstacles, { build: b, seed: 7, radio, allTalk: $('allTalk').checked });
+  const out = [33, 34, 35].map(b => {
+    const w = new S.World(layout.riders, world.obstacles, { build: b, seed: 7, radio, allTalk: $('allTalk').checked, route: layout.route });
     w.run(90000);
     const rows = w.report(), avg = k => rows.length ? rows.reduce((a, r) => a + r[k], 0) / rows.length : 0;
     const q = Math.max(0, ...w.links.map(l => l.maxWait)) / 1000;
     return { b, heard: avg('onTimePct'), worst: rows.length ? Math.min(...rows.map(r => r.onTimePct)) : 0, gaps: rows.reduce((a, r) => a + r.gaps, 0), delay: avg('delay'), q };
   });
-  const label = { 32: 'Build 32', 33: 'Build 33 (on GitHub)', 34: 'Build 34 (new)' };
+  const label = { 32: 'Build 32', 33: 'Build 33 (on GitHub)', 34: 'Build 34', 35: 'Build 35 (newest)' };
   $('cmp').innerHTML = `<div class="scroll"><table><thead><tr><th>Build</th><th>On time, avg</th><th>Worst pair</th><th>Gaps</th><th>Delay avg</th><th>Longest queue</th></tr></thead><tbody>${out.map(o =>
     `<tr><td>${label[o.b]}</td><td>${o.heard.toFixed(0)} %</td><td>${o.worst.toFixed(0)} %</td><td>${o.gaps}</td><td>${o.delay.toFixed(0)} ms</td><td>${o.q.toFixed(1)} s</td></tr>`).join('')}</tbody></table></div>
     <p class="note">Same layout, same pretend radio, 90 simulated seconds each. "On time" means played within 0.8 s of being spoken.</p>`;

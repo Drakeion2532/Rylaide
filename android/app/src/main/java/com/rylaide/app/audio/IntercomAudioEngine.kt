@@ -153,7 +153,8 @@ class IntercomAudioEngine(
             minPrebuffer = VoiceBundle.FRAMES_PER_PACKET,
             maxPrebuffer = VoiceBundle.FRAMES_PER_PACKET * 3,
             concealUnderrunFrames = 2,
-            startAnywayTicks = 10 // 200 ms
+            startAnywayTicks = 10, // 200 ms
+            measured = true
         )
         val decoder = OpusVoiceDecoder()
         @Volatile var lastHeardMs = 0L
@@ -321,6 +322,7 @@ class IntercomAudioEngine(
         stream.lastHeardMs = now
         // A rider on a weak link sends bigger packets; make room for a whole one.
         stream.jitter.fitPacketFrames(frames.size)
+        stream.jitter.arrived(frames[0].first, frames.size, android.os.SystemClock.elapsedRealtime())
         if (VoiceBundle.isAfterPause(packet)) stream.jitter.markResume(frames[0].first)
         for ((seq, opus) in frames) stream.jitter.put(seq, opus)
         if (now - lastPruneMs > 2000) {
