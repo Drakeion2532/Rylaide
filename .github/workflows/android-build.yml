@@ -53,6 +53,13 @@ jobs:
           fi
           exit $code
 
+      - name: Range simulation report
+        if: always()
+        run: |
+          if [ -f android/app/build/sim/range-report.md ]; then
+            cat android/app/build/sim/range-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: rylaide-debug-apk
