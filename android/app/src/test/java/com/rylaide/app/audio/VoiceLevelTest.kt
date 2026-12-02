@@ -58,6 +58,23 @@ class VoiceLevelTest {
     }
 
     @Test
+    fun stillSkippingAfterGoingLightStepsDownToMinimal() {
+        assertEquals(VoiceLevel.POOR, step(80, skipAt = now))          // first skip: POOR
+        now += 1_000; assertEquals(VoiceLevel.POOR, step(80, skipAt = now)) // too soon to judge
+        now += 1_500; assertEquals(VoiceLevel.MINIMAL, step(80, skipAt = now))
+        now += 3_000; assertEquals(VoiceLevel.MINIMAL, step(80, skipAt = now)) // stays at the floor
+    }
+
+    @Test
+    fun minimalRecoversOneStepAtATime() {
+        step(80, skipAt = now); now += 2_500; step(80, skipAt = now)
+        assertEquals(VoiceLevel.MINIMAL, policy.level)
+        now += VoiceLevelPolicy.SKIP_RECENT_MS            // skips have stopped
+        step(80)
+        now += VoiceLevelPolicy.STEP_UP_AFTER_MS; assertEquals(VoiceLevel.POOR, step(80))
+    }
+
+    @Test
     fun noOfflineLinkGoesBackToNormal() {
         step(700)
         assertEquals(VoiceLevel.NORMAL, step(700, linked = false))

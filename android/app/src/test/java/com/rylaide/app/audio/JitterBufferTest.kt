@@ -213,4 +213,40 @@ class JitterBufferTest {
         for (i in 0..9) b.put(i, data(i)) // two 5-frame packets at once
         assertEquals((0..9).toList(), (0..9).map { b.takeValue() })
     }
+
+    // ---- Build 34: old pieces never come back as delay ----
+
+    private fun rideBuffer() = JitterBuffer(
+        prebufferFrames = 3, maxFrames = 18, catchUpExtraFrames = 6, adaptive = true,
+        minPrebuffer = 3, maxPrebuffer = 9, concealUnderrunFrames = 2, startAnywayTicks = 10
+    )
+
+    @Test
+    fun aLateLeftoverPiecePlaysSoonInsteadOfWaitingForTheNextSentence() {
+        val b = rideBuffer()
+        b.put(100, data(100)); b.put(101, data(101)) // 2 frames, less than the prebuffer
+        repeat(9) { assertEquals(null, b.takeValue()) }
+        assertEquals(100, b.takeValue())             // the 10th tick plays it anyway
+        assertEquals(101, b.takeValue())
+    }
+
+    @Test
+    fun newSpeechThrowsAwayAPieceLeftFromLongAgo() {
+        val b = JitterBuffer(prebufferFrames = 3, maxFrames = 18) // no start-anyway: the old way it got stuck
+        b.put(100, data(1)); b.put(101, data(2))       // leftover from an earlier sentence
+        for (i in 900..902) b.put(i, data(i and 0xFF)) // the rider talks again, 16 s later
+        assertEquals(900 and 0xFF, b.takeValue())      // plays the new words, not the old ones
+        assertEquals(2L, b.staleDropped)
+    }
+
+    @Test
+    fun aBigJumpIsSkippedNotFilledWithMadeUpSound() {
+        val b = JitterBuffer(prebufferFrames = 2, maxFrames = 8)
+        b.put(0, data(0)); b.put(1, data(1))
+        assertEquals(0, b.takeValue())
+        b.put(500, data(5)); b.put(501, data(6))       // frame numbers run on through a pause
+        assertEquals(5, b.takeValue())                 // straight to the new words
+        assertEquals(6, b.takeValue())
+        assertEquals(0L, b.concealed)
+    }
 }

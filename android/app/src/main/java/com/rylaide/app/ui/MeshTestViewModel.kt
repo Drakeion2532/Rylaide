@@ -246,6 +246,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
             "\n" + delayTestText.substringBefore(" One way").substringBefore(" Accuracy") +
             "\n" + internetLine +
             (if (mesh.voiceSkippedBacklog > 0) "\nOffline link busy: skipped ${mesh.voiceSkippedBacklog} voice packets to stay live" else "") +
+            (if (mesh.voiceSkippedSlowRider > 0 || mesh.relaySkipped > 0) "\nSlow rider skipped: ${mesh.voiceSkippedSlowRider} of our packets, ${mesh.relaySkipped} passed-on packets (the others still got them)" else "") +
             (if (engine.speakerEchoGuard) "\nSpeaker mode: one person talks at a time (stops echo). Use earphones to talk over each other." else "") +
             (if (audioRestarts > 0) "\nAudio restarted $audioRestarts time(s) after a mic or speaker fault" else "")
 
@@ -557,7 +558,7 @@ class MeshTestViewModel(app: Application) : AndroidViewModel(app), MeshDiscovery
         fun granted(p: String) =
             ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
         addLog(
-            "Build 33, lighter voice on a weak link + weak-signal warning per rider, speaker echo guard + jitter buffer sized for 3-frame packets + voice handled off the screen thread + smarter backlog guards + audio self-repair + full copied log + Wi-Fi low-latency lock, voice sent 3 frames per packet + faster backlog guard + internet status shown + built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
+            "Build 34, per-rider backlog limit + stale voice dropped + frames numbered by time + minimal voice level + jitter buffer never replays old voice, Build 33 lighter voice on a weak link + weak-signal warning per rider, speaker echo guard + jitter buffer sized for 3-frame packets + voice handled off the screen thread + smarter backlog guards + audio self-repair + full copied log + Wi-Fi low-latency lock, voice sent 3 frames per packet + faster backlog guard + internet status shown + built-in relay address + ride test panel on the ride screen + test summary at top + copy log + shared engine + staggered reconnect + delay test beeps + real Home and ride screens + encryption + hidden group code + transport layer + session state + internet path + offline link, backlog guard + ride service + road fixes, relay through other riders + steady link type + noise levels + link mode switch + link delay readout + wind and noise reducer + auto device switching (Android ${android.os.Build.VERSION.SDK_INT}). Permissions: " +
                 "coarse=${granted(Manifest.permission.ACCESS_COARSE_LOCATION)} " +
                 "fine=${granted(Manifest.permission.ACCESS_FINE_LOCATION)} " +
                 "mic=${granted(Manifest.permission.RECORD_AUDIO)}"

@@ -32,7 +32,14 @@ class JitterBuffer(
      * with the codec's smooth concealment instead of a hard gap. If the missing packet
      * then turns up, it counts as late and the buffer grows. 0 keeps the old behaviour.
      */
-    private val concealUnderrunFrames: Int = 0
+    private val concealUnderrunFrames: Int = 0,
+    /**
+     * A leftover piece smaller than the prebuffer (often the last words of a sentence that
+     * arrived late) used to wait until the rider spoke again, maybe minutes later, and then
+     * play first, putting everything after it that far behind. Now it plays after this many
+     * 20 ms ticks of waiting. 0 keeps the old behaviour.
+     */
+    private val startAnywayTicks: Int = 0
 ) {
 
     sealed class Result {
@@ -74,6 +81,23 @@ class JitterBuffer(
     /** Frames skipped on purpose to shed delay after a burst of packets. */
     @Volatile var skipped = 0L
         private set
+    /** Old pieces thrown away because much newer voice had already arrived. */
+    @Volatile var staleDropped = 0L
+        private set
+    private var waitingTicks = 0
+    // Frame number where the rider started talking again after a pause (unwrapped), or -1.
+    private var resumeAt = -1L
+
+    /**
+     * The packet starting at [seq16] is the first after a pause. Frames are numbered through
+     * pauses, so the missing numbers before it are silence: skip them instead of counting
+     * them as lost (which would make the buffer grow after every pause in a sentence).
+     */
+    @Synchronized
+    fun markResume(seq16: Int) {
+        if (highestSeq < 0) return // idle: the next put starts fresh anyway
+        resumeAt = unwrap(seq16)
+    }
 
     /**
      * A rider on a weak link sends more frames per packet (see VoiceLevel). Each limit
@@ -103,6 +127,11 @@ class JitterBuffer(
             grow()
             return
         }
+        // Anything far older than this packet is from an earlier sentence: never play it.
+        while (packets.isNotEmpty() && packets.firstKey() < seq - maxFrames) {
+            packets.pollFirstEntry()
+            staleDropped++
+        }
         packets[seq] = data
         if (packets.size > maxFrames) {
             // Fell behind: jump forward to the newest audio instead of lagging.
@@ -110,17 +139,33 @@ class JitterBuffer(
             repeat(drop) { packets.pollFirstEntry() }
             if (playing) nextSeq = packets.firstKey()
         }
-        if (!playing && packets.size >= target) {
-            playing = true
-            nextSeq = packets.firstKey()
-            emptyStreak = 0
-        }
+        if (!playing && packets.size >= target) startPlaying()
         bufferedFrames = packets.size
+    }
+
+    private fun startPlaying() {
+        playing = true
+        nextSeq = packets.firstKey()
+        emptyStreak = 0
+        waitingTicks = 0
     }
 
     @Synchronized
     fun take(): Result {
-        if (!playing) return Result.Nothing
+        if (!playing) {
+            if (startAnywayTicks > 0 && packets.isNotEmpty() && ++waitingTicks >= startAnywayTicks) startPlaying()
+            else return Result.Nothing
+        }
+        // A jump far ahead (a long pause, or old pieces dropped): skip to the new voice
+        // instead of filling the gap with seconds of made-up sound.
+        if (packets.isNotEmpty() && packets.firstKey() - nextSeq > maxFrames) nextSeq = packets.firstKey()
+        // Silence before the rider spoke again: go straight to their new words.
+        if (resumeAt >= 0 && packets.isNotEmpty() && packets.firstKey() == resumeAt && nextSeq < resumeAt &&
+            !packets.containsKey(nextSeq)
+        ) {
+            nextSeq = resumeAt
+        }
+        if (resumeAt in 0L until nextSeq) resumeAt = -1L
         val data = packets.remove(nextSeq)
         if (data != null) {
             nextSeq++
@@ -166,6 +211,7 @@ class JitterBuffer(
         }
         if (emptyStreak > 5) {
             playing = false
+            resumeAt = -1L
             highestSeq = -1L
             nextSeq = -1L
         }

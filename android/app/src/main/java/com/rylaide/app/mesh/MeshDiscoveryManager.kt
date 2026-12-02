@@ -89,9 +89,12 @@ class MeshDiscoveryManager(
         private const val WEAK_RIDER_SILENT_MS = 4500L
         private const val HEALTH_INTERVAL_MS = 1000L
         private const val CONGESTED_RTT_MS = 1000
-        // Voice packets handed to Nearby but not yet sent. 4 packets = 240 ms of
-        // speech; past that, new voice is skipped so the queue never grows into seconds.
+        // Voice packets handed to Nearby but not yet sent, PER RIDER (see EndpointBacklog).
+        // 4 packets is a fraction of a second of speech; past that, that rider is skipped
+        // so their queue never grows into seconds.
         private const val MAX_VOICE_IN_FLIGHT = 4
+        // Voice we pass on for other riders may wait a little longer than our own.
+        private const val MAX_RELAY_IN_FLIGHT = 8
         // A packet with no send report after this long is forgotten. Build 31 used 1.5 s,
         // which let a stalled link take 4 more packets every 1.5 s and pile up again.
         private const val IN_FLIGHT_EXPIRY_MS = 4000L
@@ -129,7 +132,7 @@ class MeshDiscoveryManager(
     // A fresh id on every Start, so other phones never mix a restarted rider up with the old one.
     private var riderId: String = UUID.randomUUID().toString().take(6)
     private var myOrigin: Int = riderId.hashCode()
-    private var router = RelayRouter(myOrigin)
+    private var router = RelayRouter(myOrigin, lateLimitMs = RelayRouter.LATE_LIMIT_MS)
     private var presenceSeq = 0
 
     /** A rider we can hear, directly or through other riders. [hops] is 1 for a direct link. */
@@ -407,7 +410,7 @@ class MeshDiscoveryManager(
         stop()
         riderId = UUID.randomUUID().toString().take(6)
         myOrigin = riderId.hashCode()
-        router = RelayRouter(myOrigin)
+        router = RelayRouter(myOrigin, lateLimitMs = RelayRouter.LATE_LIMIT_MS)
         presenceSeq = 0
         reach.clear()
         listener.onStatus("Link mode: " + (if (twoPhoneFastMode) "2-phone fast (point-to-point)" else "group (cluster)") + ", link type: ${linkType.label}")
@@ -451,9 +454,10 @@ class MeshDiscoveryManager(
         linkRttMs = -1
         linkRttWorstMs = -1
         internetLastSeen.clear()
-        voiceInFlight.clear()
-        sendReportsSeen = false
+        backlog.reset()
         voiceSkippedBacklog = 0
+        voiceSkippedSlowRider = 0
+        relaySkipped = 0
         playedViaInternet = 0
         playedViaNearby = 0
         internetEnabled = relayServerUrl.isNotBlank()
@@ -582,31 +586,41 @@ class MeshDiscoveryManager(
         if (transports.send(message, Priority.VOICE) == 0 && connected.isNotEmpty()) audioDropped++
     }
 
-    // ---- Backlog guard: count voice packets Nearby has not finished sending ----
-    private val voiceInFlight = ConcurrentHashMap<Long, Long>()
-    // Only trust the count once Nearby has reported a finished send at least once.
-    @Volatile private var sendReportsSeen = false
-    /** Voice packets skipped because the offline link already had enough waiting. */
+    // ---- Backlog guard: voice packets Nearby has not finished sending, per rider ----
+    private val backlog = EndpointBacklog(MAX_VOICE_IN_FLIGHT, IN_FLIGHT_EXPIRY_MS) { System.currentTimeMillis() }
+    /** Voice packets skipped because every rider's link already had enough waiting. */
     @Volatile var voiceSkippedBacklog: Int = 0
+        private set
+    /** Times a packet went to the others but skipped one slow rider whose link was full. */
+    @Volatile var voiceSkippedSlowRider: Int = 0
+        private set
+    /** Relayed voice packets not passed on because that rider's link was full. */
+    @Volatile var relaySkipped: Int = 0
         private set
     @Volatile private var backlogNoticeAtMs = 0L
 
     private fun sendVoicePayload(bytes: ByteArray) {
-        val targets = connected.keys.toList()
+        val all = connected.keys.toList()
+        val targets = backlog.withRoom(all)
+        if (targets.size < all.size) {
+            // Someone's link is full: they miss this packet, the rest still hear it.
+            lastSkipAtMs = android.os.SystemClock.elapsedRealtime()
+            if (targets.isNotEmpty()) voiceSkippedSlowRider++
+        }
         if (targets.isEmpty()) return
         val payload = Payload.fromBytes(bytes)
-        voiceInFlight[payload.id] = System.currentTimeMillis()
+        backlog.sent(payload.id, targets)
         client.sendPayload(targets, payload)
     }
 
+    /** True when no connected rider has room for more voice. Counts and reports the skip. */
     private fun voiceBacklogFull(): Boolean {
-        if (!sendReportsSeen) return false
-        val now = System.currentTimeMillis()
-        voiceInFlight.entries.removeIf { now - it.value > IN_FLIGHT_EXPIRY_MS }
-        val full = voiceInFlight.size >= MAX_VOICE_IN_FLIGHT
+        if (!backlog.reportsSeen) return false
+        val full = backlog.withRoom(connected.keys).isEmpty()
         if (full) {
             voiceSkippedBacklog++
             lastSkipAtMs = android.os.SystemClock.elapsedRealtime()
+            val now = System.currentTimeMillis()
             if (now - backlogNoticeAtMs > 5000) {
                 backlogNoticeAtMs = now
                 mainHandler.post { listener.onStatus("Offline link busy: skipped some voice to stay live (${voiceSkippedBacklog} packets so far)") }
@@ -624,7 +638,7 @@ class MeshDiscoveryManager(
                 // at most 4 packets wait, so voice is never more than about 0.25 s behind.
                 // The slow-ping flag is only a fallback for phones that never report. Build 31
                 // used both, so one slow ping muted the offline link for 2 s or more.
-                backedUp = { if (sendReportsSeen) voiceBacklogFull() else congested },
+                backedUp = { if (backlog.reportsSeen) voiceBacklogFull() else congested },
                 sender = { sendVoicePayload(it) }
             ),
             InternetTransport({ internet })
@@ -777,10 +791,11 @@ class MeshDiscoveryManager(
             val wasConnected = connected.remove(endpointId) != null
             endpointSignal.remove(endpointId)
             endpointLowBandwidth.remove(endpointId)
+            backlog.forget(endpointId)
             if (wasConnected) drops++
             if (wasConnected && connected.isEmpty()) {
                 timings.onAllLost()
-                voiceInFlight.clear() // nothing is waiting to go out any more
+                backlog.clear() // nothing is waiting to go out any more
             }
             pending.remove(endpointId)
             notifyPeers()
@@ -819,7 +834,7 @@ class MeshDiscoveryManager(
         override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
             // Reports arrive for packets we send too. A finished one leaves the backlog count.
             if (update.status != PayloadTransferUpdate.Status.IN_PROGRESS) {
-                if (voiceInFlight.remove(update.payloadId) != null) sendReportsSeen = true
+                backlog.finished(update.payloadId, endpointId)
             }
         }
     }
@@ -837,7 +852,19 @@ class MeshDiscoveryManager(
         if (decision.forward) {
             val passOn = RelayPacket.withTtl(bytes, p.ttl - 1)
             val others = connected.keys.filter { it != fromEndpointId }
-            if (others.isNotEmpty()) client.sendPayload(others, Payload.fromBytes(passOn))
+            if (p.type == RelayPacket.TYPE_AUDIO) {
+                // Relayed voice used to skip the backlog guard, so a busy middle rider could
+                // queue many seconds of old voice for the riders behind them.
+                val withRoom = backlog.withRoom(others, MAX_RELAY_IN_FLIGHT)
+                if (withRoom.size < others.size) relaySkipped++
+                if (withRoom.isNotEmpty()) {
+                    val payload = Payload.fromBytes(passOn)
+                    backlog.sent(payload.id, withRoom)
+                    client.sendPayload(withRoom, payload)
+                }
+            } else if (others.isNotEmpty()) {
+                client.sendPayload(others, Payload.fromBytes(passOn))
+            }
             // Act as a bridge: a rider with no internet reaches the internet through us.
             // Skip it when that rider is already on the internet themselves.
             if (!fromInternet && internet.up) {

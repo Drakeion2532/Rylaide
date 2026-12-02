@@ -105,4 +105,46 @@ class RelayRouterTest {
         }
         assertEquals(5000, played)
     }
+
+    // ---- Build 34: voice frames are numbered every 20 ms, so a late piece can be spotted ----
+
+    private var clock = 0L
+    private fun timed() = RelayRouter(1, lateLimitMs = RelayRouter.LATE_LIMIT_MS) { clock }
+
+    @Test
+    fun voiceThatCameTheLongWayRoundIsDroppedAndNotPassedOn() {
+        val r = timed()
+        // Frames 0..9 arrive on time (frame n at n x 20 ms).
+        for (n in 0..9) { clock = n * 20L; assertTrue(r.accept(audio, 2, n, 4).deliver) }
+        // The rider pauses; the next piece, frame 10, turns up 16 s late by a slow path.
+        clock = 10 * 20L + 16_000
+        assertFalse(r.accept(audio, 2, 10, 4).deliver)
+        // New speech after the pause (numbered by time) is fine.
+        clock = 900 * 20L
+        assertTrue(r.accept(audio, 2, 900, 4).deliver)
+    }
+
+    @Test
+    fun aLittleLateIsStillPlayed() {
+        val r = timed()
+        clock = 0; assertTrue(r.accept(audio, 2, 0, 4).deliver)
+        clock = 20 + 400; assertTrue(r.accept(audio, 2, 1, 4).deliver) // 400 ms behind: fine
+    }
+
+    @Test
+    fun aRiderWhoRestartsTheAppIsHeardAgainSoon() {
+        val r = timed()
+        for (n in 0..3000) { clock = n * 20L; r.accept(audio, 2, n, 4) }
+        // They restart: their numbers begin at 0 again.
+        var heard = 0
+        for (n in 0 until 30) { clock = 3001 * 20L + n * 20L; if (r.accept(audio, 2, n, 4).deliver) heard++ }
+        assertTrue("heard $heard of 30 after a restart", heard >= 30 - RelayRouter.RESTART_STREAK)
+    }
+
+    @Test
+    fun presenceIsNotJudgedByTime() {
+        val r = timed()
+        clock = 0; assertTrue(r.accept(RelayPacket.TYPE_PRESENCE, 2, 0, 4).deliver)
+        clock = 60_000; assertTrue(r.accept(RelayPacket.TYPE_PRESENCE, 2, 1, 4).deliver)
+    }
 }

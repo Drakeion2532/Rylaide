@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rylaide Link Lab</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a rider's test bench, practical and direct, numbers you act on.
+   IDEA: a stretch of road seen from above, riders as markers, radio links drawn between them.
+   PICTURE: the live road map with link lines coloured by signal, obstacles you drag in.
+   COLOUR and TYPE: asphalt and road paint, Rylaide amber #E8A33D, live red, connected green; Barlow Condensed signage over Barlow.
+   LAYOUT: map first and wide, phone screens beside it, then results, findings and assumptions. */
+:root{color-scheme:light dark;
+--bg:light-dark(#f4f2ee,#14161a);--panel:light-dark(#ffffff,#1d2026);--ink:light-dark(#1b1d21,#eceae4);--mute:light-dark(#62656c,#9a9da4);
+--line:light-dark(#dedad2,#2c3038);--asphalt:light-dark(#3a3d43,#24272d);--paint:#f3efe4;--amber:#E8A33D;--amberInk:light-dark(#8a5a10,#E8A33D);
+--green:#1DAA5C;--red:#d0392f;--yellow:#e6c229}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Barlow,system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Barlow Condensed",Barlow,sans-serif;line-height:1.05;margin:0;text-wrap:balance}
+h1{font-size:clamp(30px,4vw,44px)}h2{font-size:24px;margin-bottom:10px}
+.band{padding:18px max(3vw,14px)}
+.top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:end;justify-content:space-between}
+.top p{margin:4px 0 0;color:var(--mute);max-width:70ch}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+button,select{font:600 15px Barlow,sans-serif;min-height:44px;padding:0 14px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button.main{background:var(--amber);border-color:var(--amber);color:#1b1d21}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg button{border:0;border-radius:0}
+.clock{font:700 22px "Barlow Condensed",sans-serif;min-width:5ch;text-align:right;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px;align-items:start}
+@media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr)}}
+.fig{position:relative;height:clamp(320px,52vh,560px);border-radius:14px;overflow:hidden;background:var(--asphalt);touch-action:none}
+.fig canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--mute);margin-top:8px}
+.legend i{display:inline-block;width:22px;height:4px;border-radius:2px;vertical-align:middle;margin-right:5px}
+.phones{display:grid;gap:10px}
+.phone{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px}
+.phone.sel{outline:3px solid var(--amber)}
+.phone b{font-family:"Barlow Condensed";font-size:20px}
+.chip{display:inline-block;font-size:13px;font-weight:600;padding:2px 8px;border-radius:999px;margin-left:6px}
+.c-up{background:#ddf3e4;color:#15633a}.c-deg{background:#fff0d6;color:#7a4e00}.c-down{background:#fbe3e3;color:#9c1d14}
+.phone small{display:block;color:var(--mute);font-size:13px}
+.who{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.who span{font-size:13px;border:1px solid var(--line);border-radius:8px;padding:1px 7px}
+.who .weak{border-color:var(--amber);color:var(--amberInk)}
+.editor{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px;display:grid;gap:8px}
+.editor label{display:flex;justify-content:space-between;gap:10px;align-items:center;font-size:15px}
+input[type=range]{width:150px}input[type=checkbox]{width:22px;height:22px}
+.cols{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:18px}
+@media(max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}}
+table{width:100%;border-collapse:collapse;font-size:15px;font-variant-numeric:tabular-nums}
+th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}th{font-weight:600;color:var(--mute);font-size:13px}
+.meter{display:inline-block;width:60px;height:8px;border-radius:4px;background:var(--line);vertical-align:middle;margin-left:6px;overflow:hidden}
+.meter i{display:block;height:100%}
+.find{list-style:none;padding:0;margin:0;display:grid;gap:8px}
+.find li{background:var(--panel);border:1px solid var(--line);border-left:5px solid var(--amber);border-radius:10px;padding:8px 12px}
+.find li.s2{border-left-color:var(--red)}
+.empty{color:var(--mute)}
+.log{max-height:220px;overflow:auto;font-size:13px;color:var(--mute);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+details{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 14px;margin-top:14px}
+summary{font-weight:600;cursor:pointer;min-height:32px}
+.note{font-size:13px;color:var(--mute)}
+.scroll{overflow-x:auto}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.meter{display:none}}
+</style>
+</head>
+<body>
+<div class="band">
+  <div class="top">
+    <div>
+      <h1>Rylaide link lab</h1>
+      <p>Drag riders and obstacles on the road. Every phone runs the app's own voice, relay and reconnect rules from Build 34. Only the radio is simulated. Riders take turns to talk, with short pauses like real speech.</p>
+    </div>
+    <div class="clock" id="clock" aria-live="off">0:00</div>
+  </div>
+  <div class="bar">
+    <button class="main" id="play">Pause</button>
+    <div class="seg" role="group" aria-label="Speed" id="speed">
+      <button data-s="1">1×</button><button data-s="4" aria-pressed="true">4×</button><button data-s="16">16×</button>
+    </div>
+    <select id="preset" aria-label="Scenario"></select>
+    <select id="build" aria-label="App build">
+      <option value="32">Build 32 (fixed voice)</option>
+      <option value="33">Build 33 (on GitHub now)</option>
+      <option value="34" selected>Build 34 (new fixes)</option>
+    </select>
+    <button id="reset">Restart</button>
+    <button id="addR">Add rider</button>
+    <select id="addO" aria-label="Add obstacle">
+      <option value="">Add obstacle…</option>
+      <option value="truck">Truck (12 dB)</option><option value="wall">Wall (15 dB)</option>
+      <option value="building">Building (25 dB)</option><option value="hill">Hill (35 dB)</option>
+    </select>
+    <label class="note"><input type="checkbox" id="allTalk"> Everyone talks at once</label>
+  </div>
+</div>
+
+<div class="band grid" style="padding-top:0">
+  <div>
+    <div class="fig" id="fig"><canvas id="cv" aria-label="Road map with riders, obstacles and radio links"></canvas></div>
+    <div class="legend">
+      <span><i style="background:var(--green)"></i>Wi-Fi link</span><span><i style="background:var(--yellow)"></i>medium</span>
+      <span><i style="background:var(--red)"></i>Bluetooth (weak)</span><span><i style="background:#8c9099;height:2px"></i>connecting</span>
+      <span>Ring = talking · badge = voice level · 1 grid square = 50 m</span>
+    </div>
+  </div>
+  <div class="phones">
+    <div class="editor" id="editor"></div>
+    <div id="phones" class="phones"></div>
+  </div>
+</div>
+
+<div class="band cols">
+  <section>
+    <h2>Who hears whom</h2>
+    <div class="scroll"><table id="tbl"><thead><tr><th>Listener ← speaker</th><th>Heard on time</th><th>Heard late</th><th>Gaps</th><th>Delay avg</th><th>Worst</th><th>Path</th></tr></thead><tbody></tbody></table></div>
+    <div class="bar"><button id="compare">Compare builds on this layout (90 s)</button></div>
+    <div id="cmp"></div>
+  </section>
+  <section>
+    <h2>Problems found</h2>
+    <ul class="find" id="find"></ul>
+    <h2 style="margin-top:16px">Ride log</h2>
+    <div class="log" id="log"></div>
+  </section>
+</div>
+
+<div class="band" style="padding-top:0">
+  <details>
+    <summary>Radio assumptions (edit to match your road tests)</summary>
+    <p class="note">Signal margin = budget − (40 + 10·n·log₁₀ distance) − body loss − obstacles. Above the Wi-Fi line Nearby moves 80 payloads/s; medium 30/s; Bluetooth 14/s and about 3 KB/s. Near the drop line the link stalls for 0.3 to 2.8 s at a time. These are estimates shaped by Builds 13 to 32, not measurements. Change them, then Restart.</p>
+    <div class="editor" id="radio"></div>
+  </details>
+</div>
+
+<script>
+/*CORE*/
+</script>
+<script>
+{
+const S = RylaideSim;
+const NAMES = ['Asha', 'Ravi', 'Meera', 'Kabir', 'Isha', 'Dev'];
+const OBS = { truck: { w: 12, h: 4, db: 12, label: 'Truck' }, wall: { w: 3, h: 40, db: 15, label: 'Wall' }, building: { w: 40, h: 40, db: 25, label: 'Building' }, hill: { w: 60, h: 60, db: 35, label: 'Hill' } };
+const PRESETS = [
+  { name: 'Two riders drifting apart', riders: [{ x: 0, y: 0 }, { x: 40, y: 0, vx: 2.5 }], obs: [] },
+  { name: 'Truck between two riders', riders: [{ x: 0, y: 0 }, { x: 80, y: 0 }], obs: [{ x: 34, y: -2, ...OBS.truck }] },
+  { name: 'Round the corner (relay)', riders: [{ x: 0, y: 0 }, { x: 60, y: 0 }, { x: 60, y: 90 }], obs: [{ x: 15, y: 20, w: 30, h: 60, db: 25, label: 'Building' }] },
+  { name: 'Convoy of four, 300 m long', riders: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 200, y: 0 }, { x: 300, y: 0 }], obs: [] },
+  { name: 'Highway, five at different speeds', riders: [0, 1, 2, 3, 4].map(i => ({ x: i * 30, y: (i % 2) * 6 - 3, vx: i * 0.8 })), obs: [] },
+  { name: 'Far apart, both on mobile data', riders: [{ x: 0, y: 0, internet: true }, { x: 340, y: 0, internet: true }], obs: [] },
+];
+let follow = true, world, playing = true, speed = 4, sel = null, drag = null, view = { cx: 0, cy: 0, s: 2 };
+let layout = null, radio = Object.assign({}, S.RADIO);
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function loadPreset(i) {
+  const p = PRESETS[i];
+  layout = { riders: p.riders.map((r, k) => Object.assign({ name: NAMES[k], talks: true }, r)), obs: p.obs.map(o => Object.assign({}, o)) };
+  restart(true);
+}
+function restart(fit) {
+  world = new S.World(layout.riders, layout.obs, { build: +$('build').value, seed: 7, radio, allTalk: $('allTalk').checked });
+  if (fit) { follow = true; fitView(); }
+  sel = null; renderEditor();
+}
+function fitView() {
+  const src = world ? world.riders : layout.riders;
+  const pts = src.map(r => [r.x + (r.vx || 0) * 30, r.y]).concat(src.map(r => [r.x, r.y]));
+  layout.obs.forEach(o => pts.push([o.x, o.y], [o.x + o.w, o.y + o.h]));
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const fig = $('fig'), W = fig.clientWidth, H = fig.clientHeight;
+  const spanX = Math.max(120, Math.max(...xs) - Math.min(...xs) + 80), spanY = Math.max(120, Math.max(...ys) - Math.min(...ys) + 80);
+  view.s = Math.min(W / spanX, H / spanY);
+  view.cx = (Math.max(...xs) + Math.min(...xs)) / 2; view.cy = (Math.max(...ys) + Math.min(...ys)) / 2;
+}
+const toPx = (x, y) => { const f = $('fig'); return [f.clientWidth / 2 + (x - view.cx) * view.s, f.clientHeight / 2 + (y - view.cy) * view.s]; };
+const toM = (px, py) => { const f = $('fig'); return [(px - f.clientWidth / 2) / view.s + view.cx, (py - f.clientHeight / 2) / view.s + view.cy]; };
+
+// ---- Drawing ----
+const cv = $('cv'), ctx = cv.getContext('2d');
+function draw() {
+  const f = $('fig'), W = f.clientWidth, H = f.clientHeight, dpr = devicePixelRatio || 1;
+  if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  // grid every 50 m and the road
+  ctx.strokeStyle = 'rgba(255,255,255,.06)'; ctx.lineWidth = 1;
+  const [x0, y0] = toM(0, 0), [x1, y1] = toM(W, H);
+  for (let x = Math.floor(x0 / 50) * 50; x < x1; x += 50) { const [px] = toPx(x, 0); ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke(); }
+  for (let y = Math.floor(y0 / 50) * 50; y < y1; y += 50) { const [, py] = toPx(0, y); ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(W, py); ctx.stroke(); }
+  const [, ry] = toPx(0, 0), roadH = Math.max(18, 14 * view.s);
+  ctx.fillStyle = 'rgba(0,0,0,.25)'; ctx.fillRect(0, ry - roadH / 2, W, roadH);
+  ctx.strokeStyle = 'rgba(243,239,228,.55)'; ctx.setLineDash([14, 12]); ctx.beginPath(); ctx.moveTo(0, ry); ctx.lineTo(W, ry); ctx.stroke(); ctx.setLineDash([]);
+  // obstacles
+  for (const o of world.obstacles) {
+    const [px, py] = toPx(o.x, o.y), w = o.w * view.s, h = o.h * view.s;
+    ctx.fillStyle = sel && sel.kind === 'o' && world.obstacles[sel.i] === o ? 'rgba(232,163,61,.55)' : 'rgba(120,126,138,.75)';
+    ctx.fillRect(px, py, Math.max(w, 4), Math.max(h, 4));
+    ctx.fillStyle = '#f3efe4'; ctx.font = '600 12px Barlow'; ctx.fillText(`${o.label} −${o.db} dB`, px, py - 5);
+  }
+  // links
+  for (const p of world.pairs.values()) {
+    if (p.state === 'DOWN') continue;
+    const A = world.riders[p.a], B = world.riders[p.b], [ax, ay] = toPx(A.x, A.y), [bx, by] = toPx(B.x, B.y);
+    ctx.lineWidth = p.state === 'UP' ? 4 : 2;
+    ctx.strokeStyle = p.state !== 'UP' ? '#8c9099' : p.mode === 'wifi' ? '#1DAA5C' : p.mode === 'medium' ? '#e6c229' : '#d0392f';
+    if (p.state !== 'UP') ctx.setLineDash([6, 6]);
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke(); ctx.setLineDash([]);
+    const mx = (ax + bx) / 2, my = (ay + by) / 2, d = Math.hypot(A.x - B.x, A.y - B.y);
+    const txt = `${d.toFixed(0)} m · ${p.margin.toFixed(0)} dB`;
+    ctx.font = '600 12px Barlow'; const tw = ctx.measureText(txt).width;
+    ctx.fillStyle = 'rgba(20,22,26,.8)'; ctx.fillRect(mx - tw / 2 - 4, my - 18, tw + 8, 16);
+    ctx.fillStyle = '#eceae4'; ctx.fillText(txt, mx - tw / 2, my - 6);
+  }
+  // riders
+  for (const r of world.riders) {
+    const [px, py] = toPx(r.x, r.y), talking = world.isTalking(r, world.now);
+    if (talking) { ctx.strokeStyle = '#d0392f'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(px, py, 20 + 3 * Math.sin(world.now / 120), 0, 7); ctx.stroke(); }
+    ctx.fillStyle = sel && sel.kind === 'r' && sel.i === r.i ? '#E8A33D' : '#f3efe4';
+    ctx.beginPath(); ctx.arc(px, py, 14, 0, 7); ctx.fill();
+    ctx.fillStyle = '#1b1d21'; ctx.font = '700 13px Barlow'; ctx.textAlign = 'center'; ctx.fillText(r.name.slice(0, 2).toUpperCase(), px, py + 5);
+    ctx.fillStyle = '#f3efe4'; ctx.font = '600 13px Barlow'; ctx.fillText(r.name + (r.internet ? ' · data' : ''), px, py + 32);
+    if (r.level > 0) { ctx.fillStyle = r.level >= 2 ? '#d0392f' : '#E8A33D'; ctx.font = '700 11px Barlow'; ctx.fillText(S.LEVELS[r.level].name, px, py - 22); }
+    ctx.textAlign = 'start';
+  }
+}
+
+// ---- Side panels ----
+const chipOf = s => s === 'UP' ? ['c-up', 'Connected · offline link'] : s === 'DEGRADED' ? ['c-deg', 'Weak connection'] : ['c-down', 'No riders reachable'];
+function renderPhones() {
+  $('phones').innerHTML = world.riders.map(r => {
+    const reach = world.reachable(r.i);
+    const net = r.internet && world.riders.some(o => o !== r && o.internet);
+    const [cls, txt] = net && r.offline !== 'UP' ? ['c-up', 'Connected · internet'] : chipOf(r.offline || 'DOWN');
+    const who = reach.length ? reach.map(e => `<span class="${e.weak ? 'weak' : ''}">${esc(world.riders[e.i].name)}${e.hops > 1 ? ' · ' + e.hops + ' hops' : e.hops === 0 ? ' · internet' : ''}${e.weak ? ' · weak' : ''}</span>`).join('') : '<span>nobody yet</span>';
+    return `<div class="phone ${sel && sel.kind === 'r' && sel.i === r.i ? 'sel' : ''}"><b>${esc(r.name)}</b><span class="chip ${cls}">${txt}</span>
+      <small>Voice: ${S.LEVELS[r.level].name}${r.skipped ? ' · skipped ' + r.skipped + ' packets' : ''}</small><div class="who">${who}</div></div>`;
+  }).join('');
+}
+function bar(pct) { const c = pct >= 90 ? 'var(--green)' : pct >= 70 ? 'var(--amber)' : 'var(--red)'; return `<span class="meter"><i style="width:${pct.toFixed(0)}%;background:${c}"></i></span>`; }
+function renderTable() {
+  const rows = world.report();
+  $('tbl').tBodies[0].innerHTML = rows.length ? rows.map(r => `<tr><td>${esc(r.listener)} ← ${esc(r.speaker)}</td><td>${r.onTimePct.toFixed(0)} %${bar(r.onTimePct)}</td><td>${Math.max(0, r.heardPct - r.onTimePct).toFixed(0)} %</td><td>${r.gaps}</td><td>${r.delay.toFixed(0)} ms</td><td>${r.delayMax} ms</td><td>${r.viaNetPct > 50 ? 'internet' : 'offline'}</td></tr>`).join('')
+    : '<tr><td colspan="7" class="empty">Nobody has spoken yet.</td></tr>';
+  const f = world.findings();
+  const seen = new Set();
+  $('find').innerHTML = f.length ? f.filter(x => { const k = x.text; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 12).map(x => `<li class="s${x.sev}">${esc(x.text)}</li>`).join('')
+    : '<li class="empty">Nothing wrong so far. Drag riders apart or drop a truck between them.</li>';
+  $('log').innerHTML = world.events.slice(-80).reverse().map(e => `${fmt(e.t)} ${esc(e.msg)}`).join('<br>') || 'Waiting for the first link…';
+}
+const fmt = ms => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+
+function renderEditor() {
+  const ed = $('editor');
+  if (!sel) { ed.innerHTML = '<span class="note">Tap a rider or obstacle to change it. Drag to move. Changes apply live.</span>'; return; }
+  if (sel.kind === 'r') {
+    const r = world.riders[sel.i];
+    ed.innerHTML = `<b>${esc(r.name)}</b>
+      <label>Speed along the road <span><input type="range" id="e-vx" min="-5" max="5" step="0.5" value="${r.vx}"> <span id="e-vxv">${r.vx} m/s</span></span></label>
+      <label>Talks <input type="checkbox" id="e-talk" ${r.talks ? 'checked' : ''}></label>
+      <label>Mobile data on <input type="checkbox" id="e-net" ${r.internet ? 'checked' : ''}></label>
+      <button id="e-del">Remove rider</button>`;
+    $('e-vx').oninput = e => { r.vx = +e.target.value; layout.riders[sel.i].vx = r.vx; $('e-vxv').textContent = r.vx + ' m/s'; };
+    $('e-talk').onchange = e => { r.talks = e.target.checked; layout.riders[sel.i].talks = r.talks; };
+    $('e-net').onchange = e => { r.internet = e.target.checked; layout.riders[sel.i].internet = r.internet; };
+    $('e-del').onclick = () => { if (layout.riders.length <= 2) return; syncLayout(); layout.riders.splice(sel.i, 1); restart(false); };
+  } else {
+    const o = world.obstacles[sel.i];
+    ed.innerHTML = `<b>${esc(o.label)}</b>
+      <label>Signal loss <span><input type="range" id="e-db" min="3" max="45" value="${o.db}"> <span id="e-dbv">${o.db} dB</span></span></label>
+      <button id="e-del">Remove obstacle</button>`;
+    $('e-db').oninput = e => { o.db = +e.target.value; layout.obs[sel.i].db = o.db; $('e-dbv').textContent = o.db + ' dB'; };
+    $('e-del').onclick = () => { world.obstacles.splice(sel.i, 1); layout.obs.splice(sel.i, 1); sel = null; renderEditor(); };
+  }
+}
+function syncLayout() { world.riders.forEach((r, k) => Object.assign(layout.riders[k], { x: r.x, y: r.y })); }
+
+function renderRadio() {
+  const fields = [['budgetDb', 'Link budget (dB)', 90, 130, 1], ['bodyDb', 'Body / pocket loss (dB)', 0, 15, 1], ['pathExp', 'Distance loss exponent', 2, 4, 0.1],
+    ['wifiAboveDb', 'Wi-Fi above margin (dB)', 0, 30, 1], ['btBelowDb', 'Bluetooth below margin (dB)', -5, 20, 1], ['dropBelowDb', 'Link breaks below (dB)', -15, 5, 1],
+    ['connectMaxMs', 'Slowest reconnect (ms)', 3000, 52000, 1000]];
+  $('radio').innerHTML = fields.map(([k, l, a, b, st]) => `<label>${l} <span><input type="range" data-k="${k}" min="${a}" max="${b}" step="${st}" value="${radio[k]}"> <span>${radio[k]}</span></span></label>`).join('')
+    + '<button id="radioReset">Back to defaults</button>';
+  $('radio').querySelectorAll('input').forEach(i => i.oninput = e => { radio[i.dataset.k] = +e.target.value; i.nextElementSibling.textContent = e.target.value; Object.assign(world.radio, radio); });
+  $('radioReset').onclick = () => { radio = Object.assign({}, S.RADIO); renderRadio(); restart(false); };
+}
+
+// ---- Compare builds ----
+$('compare').onclick = () => {
+  syncLayout();
+  const out = [32, 33, 34].map(b => {
+    const w = new S.World(layout.riders, world.obstacles, { build: b, seed: 7, radio, allTalk: $('allTalk').checked });
+    w.run(90000);
+    const rows = w.report(), avg = k => rows.length ? rows.reduce((a, r) => a + r[k], 0) / rows.length : 0;
+    const q = Math.max(0, ...w.links.map(l => l.maxWait)) / 1000;
+    return { b, heard: avg('onTimePct'), worst: rows.length ? Math.min(...rows.map(r => r.onTimePct)) : 0, gaps: rows.reduce((a, r) => a + r.gaps, 0), delay: avg('delay'), q };
+  });
+  const label = { 32: 'Build 32', 33: 'Build 33 (on GitHub)', 34: 'Build 34 (new)' };
+  $('cmp').innerHTML = `<div class="scroll"><table><thead><tr><th>Build</th><th>On time, avg</th><th>Worst pair</th><th>Gaps</th><th>Delay avg</th><th>Longest queue</th></tr></thead><tbody>${out.map(o =>
+    `<tr><td>${label[o.b]}</td><td>${o.heard.toFixed(0)} %</td><td>${o.worst.toFixed(0)} %</td><td>${o.gaps}</td><td>${o.delay.toFixed(0)} ms</td><td>${o.q.toFixed(1)} s</td></tr>`).join('')}</tbody></table></div>
+    <p class="note">Same layout, same pretend radio, 90 simulated seconds each. "On time" means played within 0.8 s of being spoken.</p>`;
+};
+
+// ---- Input ----
+function hit(px, py) {
+  for (const r of world.riders) { const [x, y] = toPx(r.x, r.y); if (Math.hypot(px - x, py - y) < 20) return { kind: 'r', i: r.i }; }
+  for (let i = world.obstacles.length - 1; i >= 0; i--) { const o = world.obstacles[i], [x, y] = toPx(o.x, o.y);
+    if (px >= x - 6 && px <= x + Math.max(o.w * view.s, 4) + 6 && py >= y - 6 && py <= y + Math.max(o.h * view.s, 4) + 6) return { kind: 'o', i }; }
+  return null;
+}
+cv.addEventListener('pointerdown', e => {
+  const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+  sel = hit(px, py); renderEditor();
+  const [mx, my] = toM(px, py);
+  if (sel) { const t = sel.kind === 'r' ? world.riders[sel.i] : world.obstacles[sel.i]; drag = { t, dx: t.x - mx, dy: t.y - my }; }
+  else { follow = false; drag = { pan: true, x: px, y: py, cx: view.cx, cy: view.cy }; }
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+  if (drag.pan) { view.cx = drag.cx - (px - drag.x) / view.s; view.cy = drag.cy - (py - drag.y) / view.s; return; }
+  const [mx, my] = toM(px, py); drag.t.x = mx + drag.dx; drag.t.y = my + drag.dy;
+  if (sel.kind === 'o') Object.assign(layout.obs[sel.i], { x: drag.t.x, y: drag.t.y });
+});
+cv.addEventListener('pointerup', () => { drag = null; });
+cv.addEventListener('wheel', e => { e.preventDefault(); view.s *= e.deltaY < 0 ? 1.15 : 1 / 1.15; view.s = Math.min(12, Math.max(0.3, view.s)); follow = false; }, { passive: false });
+
+$('play').onclick = () => { playing = !playing; $('play').textContent = playing ? 'Pause' : 'Play'; };
+$('speed').onclick = e => { const b = e.target.closest('button'); if (!b) return; speed = +b.dataset.s; $('speed').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); };
+$('preset').innerHTML = PRESETS.map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join('');
+$('preset').onchange = e => loadPreset(+e.target.value);
+$('build').onchange = () => { syncLayout(); restart(false); };
+$('allTalk').onchange = () => { syncLayout(); restart(false); };
+$('reset').onclick = () => { syncLayout(); restart(false); };
+$('addR').onclick = () => {
+  if (layout.riders.length >= 6) return;
+  syncLayout();
+  const used = new Set(layout.riders.map(r => r.name)), name = NAMES.find(n => !used.has(n));
+  layout.riders.push({ name, x: view.cx, y: view.cy + 10, talks: true }); restart(false);
+};
+$('addO').onchange = e => {
+  const k = e.target.value; if (!k) return; e.target.value = '';
+  const o = Object.assign({}, OBS[k], { x: view.cx - OBS[k].w / 2, y: view.cy - OBS[k].h / 2 });
+  layout.obs.push(o); world.obstacles.push(Object.assign({}, o)); sel = { kind: 'o', i: world.obstacles.length - 1 }; renderEditor();
+};
+
+// ---- Loop ----
+let last = performance.now(), lastUi = 0;
+function frame(t) {
+  const dt = Math.min(100, t - last); last = t;
+  if (playing && !(drag && !drag.pan)) world.run(Math.round(dt * speed));
+  draw();
+  if (t - lastUi > 300) { lastUi = t;
+    if (follow && !drag) { const f = $('fig'); if (world.riders.some(r => { const [x, y] = toPx(r.x, r.y); return x < 30 || y < 30 || x > f.clientWidth - 30 || y > f.clientHeight - 30; })) fitView(); } renderPhones(); renderTable(); $('clock').textContent = fmt(world.now); }
+  requestAnimationFrame(frame);
+}
+const ro = new ResizeObserver(() => draw()); ro.observe($('fig'));
+renderRadio();
+loadPreset(0);
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

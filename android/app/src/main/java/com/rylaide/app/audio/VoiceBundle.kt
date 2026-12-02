@@ -11,13 +11,17 @@ package com.rylaide.app.audio
  *
  * Layout: [seq hi][seq lo][count][len 1][frame 1][len 2][frame 2]...
  * seq is the number of the first frame; the others follow it in order.
+ * The top bit of count (Build 34) marks the first packet after a pause. Frame
+ * numbers run on through pauses (they are a clock), so the listener must know a
+ * gap before this packet was silence, not lost voice.
  */
 object VoiceBundle {
     const val FRAMES_PER_PACKET = 3
     const val MAX_FRAMES = 8
     const val MAX_FRAME_BYTES = 255
+    private const val SPURT_START = 0x80
 
-    fun pack(firstSeq: Int, frames: List<ByteArray>): ByteArray {
+    fun pack(firstSeq: Int, frames: List<ByteArray>, afterPause: Boolean = false): ByteArray {
         require(frames.isNotEmpty() && frames.size <= MAX_FRAMES) { "1 to $MAX_FRAMES frames" }
         var size = 3
         for (f in frames) {
@@ -27,7 +31,7 @@ object VoiceBundle {
         val out = ByteArray(size)
         out[0] = (firstSeq shr 8).toByte()
         out[1] = firstSeq.toByte()
-        out[2] = frames.size.toByte()
+        out[2] = (frames.size or (if (afterPause) SPURT_START else 0)).toByte()
         var at = 3
         for (f in frames) {
             out[at++] = f.size.toByte()
@@ -37,11 +41,14 @@ object VoiceBundle {
         return out
     }
 
+    /** True if [packet] is the first after a pause (the gap before it was silence). */
+    fun isAfterPause(packet: ByteArray): Boolean = packet.size >= 3 && (packet[2].toInt() and SPURT_START) != 0
+
     /** The frames in [packet] as (sequence number, Opus frame), or empty if it is malformed. */
     fun unpack(packet: ByteArray): List<Pair<Int, ByteArray>> {
         if (packet.size < 5) return emptyList()
         val first = ((packet[0].toInt() and 0xFF) shl 8) or (packet[1].toInt() and 0xFF)
-        val count = packet[2].toInt() and 0xFF
+        val count = packet[2].toInt() and 0x7F
         if (count < 1 || count > MAX_FRAMES) return emptyList()
         val frames = ArrayList<Pair<Int, ByteArray>>(count)
         var at = 3

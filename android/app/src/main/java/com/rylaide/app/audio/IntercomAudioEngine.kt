@@ -132,6 +132,12 @@ class IntercomAudioEngine(
     /** Length of the phone's playback buffer in milliseconds (part of the delay you hear). */
     @Volatile var playbackBufferMs: Int = 0
         private set
+    /**
+     * Counts every 20 ms mic frame, sent or not, so a frame's number is also its time.
+     * Up to Build 33 it only counted frames we sent, so after a pause a listener could not
+     * tell new speech from an old piece that came the long way round through other riders
+     * (the Link Lab showed one played 16 s late). See RelayRouter.
+     */
     private var sendSeq = 0
 
     private class PeerStream {
@@ -146,7 +152,8 @@ class IntercomAudioEngine(
             adaptive = true,
             minPrebuffer = VoiceBundle.FRAMES_PER_PACKET,
             maxPrebuffer = VoiceBundle.FRAMES_PER_PACKET * 3,
-            concealUnderrunFrames = 2
+            concealUnderrunFrames = 2,
+            startAnywayTicks = 10 // 200 ms
         )
         val decoder = OpusVoiceDecoder()
         @Volatile var lastHeardMs = 0L
@@ -187,6 +194,7 @@ class IntercomAudioEngine(
         vad.reset()
         peers.clear()
         sendSeq = 0
+        lastSentSeq = -1
         bundle.clear()
         highPass.reset()
         autoGain.reset()
@@ -313,6 +321,7 @@ class IntercomAudioEngine(
         stream.lastHeardMs = now
         // A rider on a weak link sends bigger packets; make room for a whole one.
         stream.jitter.fitPacketFrames(frames.size)
+        if (VoiceBundle.isAfterPause(packet)) stream.jitter.markResume(frames[0].first)
         for ((seq, opus) in frames) stream.jitter.put(seq, opus)
         if (now - lastPruneMs > 2000) {
             lastPruneMs = now
@@ -326,7 +335,7 @@ class IntercomAudioEngine(
         // The speech check only notices a word after it has started, so the
         // first syllable would be cut off. Keep the last few quiet frames and
         // send them first when speech begins.
-        val preRoll = java.util.ArrayDeque<ShortArray>()
+        val preRoll = java.util.ArrayDeque<Pair<Int, ShortArray>>() // (frame number, audio)
         var speaking = false
         try {
             rec.startRecording()
@@ -346,12 +355,14 @@ class IntercomAudioEngine(
                 read += n
             }
             if (!running) return
+            val frameSeq = sendSeq
+            sendSeq = (sendSeq + 1) and 0xFFFF
             if (toneFramesLeft > 0) {
                 // Delay test: replace this mic frame with the next piece of the beep.
                 ToneProbe.fill(buffer, toneFreq, tonePhase)
                 tonePhase += FRAME_SAMPLES
                 val first = toneFramesLeft == ToneProbe.TONE_FRAMES
-                sendFrame(buffer)
+                sendFrame(buffer, frameSeq)
                 if (first) lastToneSentNs = System.nanoTime()
                 toneFramesLeft--
                 if (toneFramesLeft == 0) flushBundle()
@@ -384,15 +395,15 @@ class IntercomAudioEngine(
             if (vad.isSpeech(buffer)) {
                 if (!speaking) {
                     speaking = true
-                    for (old in preRoll) sendFrame(old)
+                    for ((oldSeq, old) in preRoll) sendFrame(old, oldSeq)
                     preRoll.clear()
                 }
                 autoGain.process(buffer, vad.lastRms, true)
-                sendFrame(buffer)
+                sendFrame(buffer, frameSeq)
             } else {
                 flushBundle()
                 speaking = false
-                preRoll.addLast(buffer.copyOf())
+                preRoll.addLast(frameSeq to buffer.copyOf())
                 while (preRoll.size > PRE_ROLL_FRAMES) preRoll.removeFirst()
             }
         }
@@ -409,6 +420,8 @@ class IntercomAudioEngine(
     // Frames waiting to go out together (see VoiceBundle). Only the capture thread touches these.
     private val bundle = ArrayList<ByteArray>(VoiceBundle.MAX_FRAMES)
     private var bundleFirstSeq = 0
+    private var bundleAfterPause = true
+    private var lastSentSeq = -1
 
     /**
      * How heavy our outgoing voice is. The mesh lowers it when the offline link is weak
@@ -417,19 +430,23 @@ class IntercomAudioEngine(
      */
     @Volatile var voiceLevel: VoiceLevel = VoiceLevel.NORMAL
 
-    private fun sendFrame(pcm: ShortArray) {
+    private fun sendFrame(pcm: ShortArray, seq: Int) {
         val level = voiceLevel
         encoder.bitrate = level.bitrate
         val opus = encoder.encode(pcm) ?: return
-        val seq = sendSeq
-        sendSeq = (sendSeq + 1) and 0xFFFF
         if (opus.isEmpty() || opus.size > VoiceBundle.MAX_FRAME_BYTES) {
             // Never happens at our bitrate; if it did, the frame is skipped and the
             // listener's decoder fills the 20 ms gap.
             flushBundle()
             return
         }
-        if (bundle.isEmpty()) bundleFirstSeq = seq
+        // A packet holds frames with consecutive numbers only.
+        if (bundle.isNotEmpty() && seq != ((bundleFirstSeq + bundle.size) and 0xFFFF)) flushBundle()
+        if (bundle.isEmpty()) {
+            bundleFirstSeq = seq
+            bundleAfterPause = lastSentSeq < 0 || seq != ((lastSentSeq + 1) and 0xFFFF)
+        }
+        lastSentSeq = seq
         bundle.add(opus)
         if (bundle.size >= level.framesPerPacket) flushBundle()
     }
@@ -437,7 +454,7 @@ class IntercomAudioEngine(
     /** Sends whatever frames are waiting. Called when a bundle is full and as soon as speech stops. */
     private fun flushBundle() {
         if (bundle.isEmpty()) return
-        val packet = VoiceBundle.pack(bundleFirstSeq, bundle)
+        val packet = VoiceBundle.pack(bundleFirstSeq, bundle, bundleAfterPause)
         bundle.clear()
         onMicPacket(packet)
     }
