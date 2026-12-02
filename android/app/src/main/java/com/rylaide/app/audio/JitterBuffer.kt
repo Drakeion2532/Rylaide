@@ -100,6 +100,9 @@ class JitterBuffer(
     private var waitingTicks = 0
     // Build 35: (arrival time, arrival - frame number x 20 ms) for recent packets
     private val arrivals = ArrayDeque<Pair<Long, Long>>()
+    // Own unwrapping for the jitter measurement. The playback counter resets when the buffer
+    // goes idle; if it did here, numbers from before and after a wrap would mix in the window.
+    private var arrivalHighest = -1L
     private var stretch = 0
     /** Frames spent waiting for late words instead of losing them. */
     @Volatile var stretched = 0L
@@ -146,7 +149,7 @@ class JitterBuffer(
     fun arrived(seq16: Int, frames: Int, nowMs: Long) {
         if (!measured) return
         // The last frame of a packet is sent right after it is captured, so use it.
-        val number = peekUnwrap(seq16) + frames - 1
+        val number = unwrapArrival(seq16) + frames - 1
         arrivals.addLast(nowMs to (nowMs - number * 20L))
         while (arrivals.isNotEmpty() && nowMs - arrivals.first().first > JITTER_WINDOW_MS) arrivals.removeFirst()
         val base = arrivals.minOf { it.second }
@@ -156,10 +159,15 @@ class JitterBuffer(
         prebufferNow = target
     }
 
-    private fun peekUnwrap(seq16: Int): Long {
-        if (highestSeq < 0) return seq16.toLong()
-        val diff = (((seq16 - (highestSeq and 0xFFFF).toInt()) + 32768) and 0xFFFF) - 32768
-        return highestSeq + diff
+    private fun unwrapArrival(seq16: Int): Long {
+        if (arrivalHighest < 0) {
+            arrivalHighest = seq16.toLong()
+            return arrivalHighest
+        }
+        val diff = (((seq16 - (arrivalHighest and 0xFFFF).toInt()) + 32768) and 0xFFFF) - 32768
+        val n = arrivalHighest + diff
+        if (n > arrivalHighest) arrivalHighest = n
+        return n
     }
 
     @Synchronized

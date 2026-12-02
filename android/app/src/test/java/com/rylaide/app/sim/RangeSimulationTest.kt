@@ -247,7 +247,7 @@ class RangeSimulationTest {
             val fixed = run(s, adaptive = false)
             val adaptive = run(s, adaptive = true)
             for ((label, r) in listOf("32 fixed" to fixed, "33 adaptive" to adaptive)) {
-                val weakPoor = ((r.timeInLevel[VoiceLevel.WEAK] ?: 0) + (r.timeInLevel[VoiceLevel.POOR] ?: 0)) / 1000
+                val weakPoor = ((r.timeInLevel[VoiceLevel.WEAK] ?: 0) + (r.timeInLevel[VoiceLevel.POOR] ?: 0) + (r.timeInLevel[VoiceLevel.MINIMAL] ?: 0)) / 1000
                 sb.append("| ${s.name} | $label | ${f(r.heardPct)} % | ${r.gapFrames} | ${r.skippedPackets} | ${r.avgDelayMs} / ${r.worstDelayMs} ms | ${r.levelChanges} | $weakPoor s |\n")
             }
             // Report only: the radio is made up, so a worse number here is a finding to

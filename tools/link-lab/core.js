@@ -85,7 +85,10 @@ class Jitter {
   /** Build 35: called once per packet with its first frame number and the arrival time. */
   arrived(s16, now, frames) {
     if (!this.smart) return;
-    const s = (this.highest < 0 ? s16 : this.unwrapPeek(s16)) + frames - 1; // last frame: sent right after it was captured
+    if (this.aHigh === undefined || this.aHigh < 0) this.aHigh = s16;
+    const dd = ((((s16 - (this.aHigh & 0xFFFF)) + 32768) & 0xFFFF) - 32768), un = this.aHigh + dd;
+    if (un > this.aHigh) this.aHigh = un;
+    const s = un + frames - 1; // last frame: sent right after it was captured (own counter, never reset)
     this.offs.push([now, now - s * 20]);
     while (this.offs.length && now - this.offs[0][0] > 4000) this.offs.shift();
     const v = this.offs.map(o => o[1]); const base = Math.min(...v);
